@@ -1,0 +1,56 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - redis_data:/data
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: telegram_offers
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d telegram_offers"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+  backend:
+    build: ./backend
+    env_file: ./backend/.env
+    ports: ["8000:8000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: sh -c "alembic upgrade head && python -m app.seed && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+  worker:
+    build: ./backend
+    env_file: ./backend/.env
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    command: celery -A app.worker.celery worker --loglevel=INFO --concurrency=1
+  scheduler:
+    build: ./backend
+    env_file: ./backend/.env
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: celery -A app.worker.celery beat --loglevel=INFO
+  frontend:
+    build: ./frontend
+    env_file: ./frontend/.env
+    ports: ["3000:3000"]
+    depends_on: [backend]
+volumes:
+  postgres_data:
+  redis_data:

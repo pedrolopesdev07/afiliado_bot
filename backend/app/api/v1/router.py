@@ -1,0 +1,415 @@
+from datetime import UTC, datetime
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.api.deps import current_user
+from app.api.v1.automation import router as automation_router
+from app.core.config import get_settings
+from app.core.security import create_access_token, decrypt_token, encrypt_token, verify_password
+from app.db.base import (
+    DestinationType,
+    Offer,
+    OfferStatus,
+    Product,
+    Publication,
+    PublicationStatus,
+    TelegramBot,
+    TelegramDestination,
+    User,
+)
+from app.db.session import get_session
+from app.schemas import (
+    BotCreate,
+    BotOut,
+    BotTestIn,
+    DestinationCreate,
+    DestinationOut,
+    LoginIn,
+    OfferCreate,
+    OfferImportIn,
+    OfferOut,
+    OfferUpdate,
+    PublicationCreate,
+    PublicationOut,
+    UserOut,
+)
+from app.services.copy import CopyGenerator
+from app.services.product_import import ProductImporter, ProductImportError
+from app.services.telegram import TelegramError, TelegramService
+
+router = APIRouter()
+telegram = TelegramService()
+copy_generator = CopyGenerator()
+product_importer = ProductImporter()
+router.include_router(automation_router)
+
+
+@router.post("/auth/login", response_model=UserOut)
+async def login(data: LoginIn, response: Response, session: AsyncSession = Depends(get_session)):
+    user = (
+        await session.execute(select(User).where(User.email == data.email))
+    ).scalar_one_or_none()
+    if not user or not verify_password(data.password, user.password_hash):
+        raise HTTPException(401, "Credenciais inválidas")
+    response.set_cookie(
+        "access_token",
+        create_access_token(str(user.id)),
+        httponly=True,
+        samesite="lax",
+        secure=get_settings().app_env == "production",
+        max_age=1800,
+    )
+    return user
+
+
+@router.post("/auth/logout", status_code=204)
+async def logout(response: Response):
+    response.delete_cookie("access_token")
+
+
+@router.get("/auth/me", response_model=UserOut)
+async def me(user: User = Depends(current_user)):
+    return user
+
+
+@router.post("/bots/test")
+async def test_bot(data: BotTestIn, _: User = Depends(current_user)):
+    return await telegram.validate_bot_token(data.token)
+
+
+@router.get("/bots", response_model=list[BotOut])
+async def bots(user: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
+    return (
+        await session.scalars(
+            select(TelegramBot)
+            .where(TelegramBot.user_id == user.id, TelegramBot.active.is_(True))
+            .order_by(TelegramBot.created_at.desc())
+        )
+    ).all()
+
+
+@router.post("/bots", response_model=BotOut, status_code=201)
+async def create_bot(
+    data: BotCreate,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    info = await telegram.validate_bot_token(data.token)
+    bot = TelegramBot(
+        user_id=user.id,
+        name=data.name,
+        telegram_id=info["telegram_id"],
+        username=info["username"],
+        token_encrypted=encrypt_token(data.token),
+    )
+    session.add(bot)
+    await session.commit()
+    await session.refresh(bot)
+    return bot
+
+
+@router.delete("/bots/{bot_id}", status_code=204)
+async def delete_bot(
+    bot_id: UUID, user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+):
+    bot = await session.get(TelegramBot, bot_id)
+    if not bot or bot.user_id != user.id:
+        raise HTTPException(404, "Bot não encontrado")
+    bot.active = False
+    await session.commit()
+
+
+@router.post("/bots/{bot_id}/verify", response_model=BotOut)
+async def verify_bot(
+    bot_id: UUID, user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+):
+    bot = await session.get(TelegramBot, bot_id)
+    if not bot or bot.user_id != user.id or not bot.active:
+        raise HTTPException(404, "Bot não encontrado")
+    info = await telegram.validate_bot_token(decrypt_token(bot.token_encrypted))
+    bot.telegram_id = info["telegram_id"]
+    bot.username = info["username"]
+    await session.commit()
+    await session.refresh(bot)
+    return bot
+
+
+@router.get("/telegram-destinations", response_model=list[DestinationOut])
+async def destinations(
+    user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+):
+    return (
+        await session.scalars(
+            select(TelegramDestination)
+            .where(TelegramDestination.user_id == user.id, TelegramDestination.active.is_(True))
+            .order_by(TelegramDestination.created_at.desc())
+        )
+    ).all()
+
+
+@router.post("/telegram-destinations", response_model=DestinationOut, status_code=201)
+async def create_destination(
+    data: DestinationCreate,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    bot = await session.get(TelegramBot, data.bot_id)
+    if not bot or bot.user_id != user.id:
+        raise HTTPException(404, "Bot não encontrado")
+    info = await telegram.get_chat_info(decrypt_token(bot.token_encrypted), data.chat_id)
+    existing = (await session.execute(select(TelegramDestination).where(
+        TelegramDestination.bot_id == bot.id,
+        TelegramDestination.chat_id == info["chat_id"],
+    ))).scalar_one_or_none()
+    if existing:
+        existing.active = True
+        existing.name = data.name or info["name"]
+        existing.username = info["username"]
+        existing.destination_type = DestinationType(
+            info["type"] if info["type"] in DestinationType._value2member_map_ else "group"
+        )
+        existing.bot_can_post = info["bot_can_post"]
+        await session.commit()
+        await session.refresh(existing)
+        return existing
+    dtype = DestinationType(
+        info["type"] if info["type"] in DestinationType._value2member_map_ else "group"
+    )
+    item = TelegramDestination(
+        user_id=user.id,
+        bot_id=bot.id,
+        name=data.name or info["name"],
+        chat_id=info["chat_id"],
+        username=info["username"],
+        destination_type=dtype,
+        bot_can_post=info["bot_can_post"],
+    )
+    session.add(item)
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(409, "Este canal ou grupo já está conectado a esse bot.") from exc
+    await session.refresh(item)
+    return item
+
+
+@router.post("/telegram-destinations/{item_id}/verify", response_model=DestinationOut)
+async def verify_destination(
+    item_id: UUID, user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+):
+    item = await session.get(TelegramDestination, item_id)
+    bot = await session.get(TelegramBot, item.bot_id) if item else None
+    if not item or item.user_id != user.id or not bot:
+        raise HTTPException(404, "Destino não encontrado")
+    info = await telegram.get_chat_info(decrypt_token(bot.token_encrypted), item.chat_id)
+    item.bot_can_post = info["bot_can_post"]
+    await session.commit()
+    return item
+
+
+@router.delete("/telegram-destinations/{item_id}", status_code=204)
+async def delete_destination(
+    item_id: UUID, user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+):
+    item = await session.get(TelegramDestination, item_id)
+    if not item or item.user_id != user.id:
+        raise HTTPException(404, "Destino não encontrado")
+    item.active = False
+    await session.commit()
+
+
+@router.get("/offers", response_model=list[OfferOut])
+async def offers(_: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
+    return (
+        await session.scalars(
+            select(Offer).options(selectinload(Offer.product)).order_by(Offer.created_at.desc())
+        )
+    ).all()
+
+
+@router.post("/offers", response_model=OfferOut, status_code=201)
+async def create_offer(
+    data: OfferCreate, _: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+):
+    p = Product(**data.product.model_dump(), product_metadata={})
+    session.add(p)
+    await session.flush()
+    text = copy_generator.generate(p, data.affiliate_url, data.coupon)
+    offer = Offer(
+        product_id=p.id,
+        affiliate_url=data.affiliate_url,
+        price_snapshot=p.price,
+        original_price_snapshot=p.original_price,
+        discount_snapshot=p.discount_percentage,
+        coupon=data.coupon,
+        generated_text=text,
+        status=OfferStatus.ready,
+    )
+    session.add(offer)
+    await session.commit()
+    return (
+        await session.execute(
+            select(Offer).options(selectinload(Offer.product)).where(Offer.id == offer.id)
+        )
+    ).scalar_one()
+
+
+@router.post("/offers/import", response_model=OfferOut, status_code=201)
+async def import_offer(
+    data: OfferImportIn,
+    _: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        imported = await product_importer.import_url(data.url)
+    except ProductImportError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    existing = (
+        await session.execute(
+            select(Product).where(
+                Product.marketplace == imported.marketplace,
+                Product.external_id == imported.external_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing:
+        for key, value in imported.__dict__.items():
+            setattr(existing, key, value)
+        product = existing
+    else:
+        product = Product(**imported.__dict__, product_metadata={})
+        session.add(product)
+        await session.flush()
+    text = copy_generator.generate(product, data.affiliate_url, data.coupon)
+    offer = Offer(
+        product_id=product.id,
+        affiliate_url=data.affiliate_url,
+        price_snapshot=product.price,
+        original_price_snapshot=product.original_price,
+        discount_snapshot=product.discount_percentage,
+        coupon=data.coupon,
+        generated_text=text,
+        status=OfferStatus.ready,
+    )
+    session.add(offer)
+    await session.commit()
+    return (
+        await session.execute(
+            select(Offer).options(selectinload(Offer.product)).where(Offer.id == offer.id)
+        )
+    ).scalar_one()
+
+
+@router.patch("/offers/{offer_id}", response_model=OfferOut)
+async def update_offer(
+    offer_id: UUID,
+    data: OfferUpdate,
+    _: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    offer = (
+        await session.execute(
+            select(Offer).options(selectinload(Offer.product)).where(Offer.id == offer_id)
+        )
+    ).scalar_one_or_none()
+    if not offer:
+        raise HTTPException(404, "Oferta não encontrada")
+    offer.edited_text = data.edited_text
+    await session.commit()
+    return offer
+
+
+@router.post("/offers/{offer_id}/generate-copy", response_model=OfferOut)
+async def regenerate(
+    offer_id: UUID, _: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+):
+    offer = (
+        await session.execute(
+            select(Offer).options(selectinload(Offer.product)).where(Offer.id == offer_id)
+        )
+    ).scalar_one_or_none()
+    if not offer:
+        raise HTTPException(404, "Oferta não encontrada")
+    offer.generated_text = copy_generator.generate(offer.product, offer.affiliate_url, offer.coupon)
+    offer.edited_text = None
+    await session.commit()
+    return offer
+
+
+@router.get("/publications", response_model=list[PublicationOut])
+async def publications(
+    _: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+):
+    return (
+        await session.scalars(select(Publication).order_by(Publication.created_at.desc()))
+    ).all()
+
+
+@router.post("/publications/send", response_model=PublicationOut, status_code=201)
+async def send_publication(
+    data: PublicationCreate,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    offer = (
+        await session.execute(
+            select(Offer).options(selectinload(Offer.product)).where(Offer.id == data.offer_id)
+        )
+    ).scalar_one_or_none()
+    bot = await session.get(TelegramBot, data.bot_id)
+    dest = await session.get(TelegramDestination, data.destination_id)
+    if (
+        not offer
+        or not bot
+        or not dest
+        or bot.user_id != user.id
+        or dest.user_id != user.id
+        or dest.bot_id != bot.id
+    ):
+        raise HTTPException(400, "Oferta, bot ou destino inválido")
+    pub = Publication(
+        offer_id=offer.id,
+        bot_id=bot.id,
+        destination_id=dest.id,
+        text=offer.edited_text or offer.generated_text,
+        image_url=offer.product.image_url,
+        status=PublicationStatus.sending,
+    )
+    session.add(pub)
+    await session.commit()
+    try:
+        pub.telegram_message_id = await telegram.send(
+            decrypt_token(bot.token_encrypted), dest.chat_id, pub.text, pub.image_url
+        )
+        pub.status = PublicationStatus.sent
+        pub.sent_at = datetime.now(UTC)
+        offer.status = OfferStatus.published
+    except TelegramError as exc:
+        pub.status = PublicationStatus.failed
+        pub.error_message = str(exc)
+    await session.commit()
+    await session.refresh(pub)
+    return pub
+
+
+@router.get("/dashboard/summary")
+async def dashboard(
+    user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+):
+    async def count(model, where=None):
+        stmt = select(model)
+        stmt = stmt.where(where) if where is not None else stmt
+        return len((await session.scalars(stmt)).all())
+
+    return {
+        "bots": await count(TelegramBot, TelegramBot.user_id == user.id),
+        "destinations": await count(TelegramDestination, TelegramDestination.user_id == user.id),
+        "offers": await count(Offer),
+        "publications": await count(Publication),
+    }

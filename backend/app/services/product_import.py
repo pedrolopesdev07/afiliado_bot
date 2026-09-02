@@ -1,0 +1,296 @@
+import hashlib
+import ipaddress
+import json
+import re
+import socket
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from html import unescape
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse
+
+import httpx
+
+from app.services.marketplaces import ShopeeProvider
+
+
+class ProductImportError(Exception):
+    pass
+
+
+@dataclass
+class ImportedProduct:
+    marketplace: str
+    external_id: str
+    title: str
+    image_url: str
+    product_url: str
+    price: Decimal
+    original_price: Decimal | None = None
+    discount_percentage: int | None = None
+    installments: int | None = None
+    installment_value: Decimal | None = None
+    category: str | None = None
+
+
+class ProductPageParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.meta: dict[str, str] = {}
+        self.json_ld: list[str] = []
+        self._json_buffer: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {key.lower(): value for key, value in attrs if value}
+        if tag.lower() == "meta":
+            key = (values.get("property") or values.get("name") or "").lower()
+            if key and values.get("content"):
+                self.meta[key] = unescape(values["content"])
+        if tag.lower() == "script" and "ld+json" in values.get("type", "").lower():
+            self._json_buffer = []
+
+    def handle_data(self, data: str) -> None:
+        if self._json_buffer is not None:
+            self._json_buffer.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._json_buffer is not None:
+            self.json_ld.append("".join(self._json_buffer))
+            self._json_buffer = None
+
+
+class ProductImporter:
+    allowed_domains = (
+        "mercadolivre.com.br",
+        "mercadolivre.com",
+        "meli.la",
+        "shopee.com.br",
+        "shope.ee",
+    )
+
+    def _validate_url(self, value: str) -> str:
+        try:
+            parsed = urlparse(value.strip())
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme not in {"http", "https"} or not host:
+                raise ValueError
+        except ValueError as exc:
+            raise ProductImportError("Informe um link válido do Mercado Livre ou da Shopee.") from exc
+        if not any(host == domain or host.endswith(f".{domain}") for domain in self.allowed_domains):
+            raise ProductImportError("Por enquanto, use um link do Mercado Livre ou da Shopee.")
+        try:
+            addresses = {item[4][0] for item in socket.getaddrinfo(host, None)}
+        except OSError as exc:
+            raise ProductImportError("Não foi possível localizar o endereço da oferta.") from exc
+        if any(ipaddress.ip_address(address).is_private for address in addresses):
+            raise ProductImportError("O endereço informado não é público.")
+        return value.strip()
+
+    async def _download(self, value: str) -> tuple[str, str]:
+        current = self._validate_url(value)
+        headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; OfertaBot/1.0)",
+            "Accept-Language": "pt-BR,pt;q=0.9",
+        }
+        async with httpx.AsyncClient(headers=headers, timeout=15) as client:
+            for _ in range(5):
+                response = await client.get(current, follow_redirects=False)
+                if response.is_redirect:
+                    location = response.headers.get("location")
+                    if not location:
+                        break
+                    current = self._validate_url(urljoin(current, location))
+                    continue
+                if response.status_code >= 400:
+                    raise ProductImportError(
+                        "O marketplace bloqueou a leitura desse link. Tente o link completo do produto."
+                    )
+                if "mercado" in (response.url.host or "") or response.url.host == "meli.la":
+                    response.encoding = "utf-8"
+                return str(response.url), response.text
+        raise ProductImportError("O link possui redirecionamentos demais.")
+
+    @staticmethod
+    def _find_product(value):
+        if isinstance(value, dict):
+            kind = value.get("@type")
+            if kind == "Product" or (isinstance(kind, list) and "Product" in kind):
+                return value
+            for child in value.values():
+                found = ProductImporter._find_product(child)
+                if found:
+                    return found
+        if isinstance(value, list):
+            for child in value:
+                found = ProductImporter._find_product(child)
+                if found:
+                    return found
+        return None
+
+    @staticmethod
+    def _decimal(value) -> Decimal | None:
+        if value is None:
+            return None
+        cleaned = re.sub(r"[^0-9,.]", "", str(value))
+        if "," in cleaned and "." in cleaned:
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        elif "," in cleaned:
+            cleaned = cleaned.replace(",", ".")
+        try:
+            return Decimal(cleaned)
+        except (InvalidOperation, ValueError):
+            return None
+
+    def _import_mercado_livre_social(self, html: str) -> ImportedProduct:
+        card = re.search(
+            r'<a\s+href="([^"]+)"[^>]*class="poly-component__title"[^>]*>(.*?)</a>',
+            html,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not card:
+            raise ProductImportError(
+                "Esse link do Mercado Livre não contém uma oferta principal identificável."
+            )
+        product_url = unescape(card.group(1))
+        title = unescape(re.sub(r"<[^>]+>", "", card.group(2))).strip()
+        context = html[max(0, card.start() - 4000) : card.end() + 5000]
+        images = [
+            unescape(url)
+            for url in re.findall(r'<img[^>]+src="([^"]+)"', context, re.IGNORECASE)
+            if url.startswith("http")
+        ]
+        current = re.search(
+            r'aria-label="Agora:\s*([\d.]+)\s*reais(?:\s+com\s+(\d+)\s+centavos)?',
+            context,
+            re.IGNORECASE,
+        )
+        previous = re.search(
+            r'aria-label="Antes:\s*([\d.]+)\s*reais(?:\s+com\s+(\d+)\s+centavos)?',
+            context,
+            re.IGNORECASE,
+        )
+
+        def money(match: re.Match | None) -> Decimal | None:
+            if not match:
+                return None
+            return Decimal(match.group(1).replace(".", "")) + Decimal(match.group(2) or 0) / 100
+
+        price = money(current)
+        original = money(previous)
+        if not title or not images or price is None:
+            raise ProductImportError(
+                "Não consegui ler os dados do produto destacado nesse link do Mercado Livre."
+            )
+        item = re.search(r"[?&]wid=(MLB\d+)", product_url, re.IGNORECASE)
+        if not item:
+            item = re.search(r"/p/(MLB\d+)", product_url, re.IGNORECASE)
+        external_id = item.group(1).upper() if item else hashlib.sha256(product_url.encode()).hexdigest()[:24]
+        discount = int(((original - price) / original) * 100) if original and original > price else None
+        return ImportedProduct(
+            marketplace="mercado_livre",
+            external_id=external_id,
+            title=title,
+            image_url=images[-1],
+            product_url=product_url,
+            price=price,
+            original_price=original,
+            discount_percentage=discount,
+        )
+
+    @staticmethod
+    def _shopee_identity(value: str) -> tuple[str, str] | None:
+        parsed = urlparse(value)
+        patterns = (
+            r"/product/(\d+)/(\d+)",
+            r"-i\.(\d+)\.(\d+)(?:[/?]|$)",
+            r"/opaanlp/(\d+)/(\d+)",
+        )
+        for pattern in patterns:
+            match = re.search(pattern, parsed.path, re.IGNORECASE)
+            if match:
+                return match.group(1), match.group(2)
+        query = dict(
+            part.split("=", 1) for part in parsed.query.split("&") if "=" in part
+        )
+        shop_id, item_id = query.get("shopid"), query.get("itemid")
+        return (shop_id, item_id) if shop_id and item_id else None
+
+    async def _import_shopee_api(self, value: str) -> ImportedProduct | None:
+        identity = self._shopee_identity(value)
+        if not identity:
+            return None
+        shop_id, item_id = identity
+        products = await ShopeeProvider().search_offers(
+            {"shop_id": shop_id, "item_id": item_id, "limit": 1}, ""
+        )
+        if not products:
+            return None
+        product = products[0]
+        return ImportedProduct(
+            marketplace=product.marketplace, external_id=product.external_id,
+            title=product.title, image_url=product.image_url,
+            product_url=product.product_url, price=product.price,
+            original_price=product.original_price,
+            discount_percentage=product.discount_percentage,
+        )
+
+    async def import_url(self, value: str) -> ImportedProduct:
+        final_url, html = await self._download(value)
+        if "shope.ee/error_page" in final_url:
+            raise ProductImportError(
+                "A Shopee informou que esse link curto é inválido ou expirou. Gere um novo link no produto e tente novamente."
+            )
+        if "/social/" in final_url:
+            return self._import_mercado_livre_social(html)
+        if "shopee.com.br" in (urlparse(final_url).hostname or ""):
+            official = await self._import_shopee_api(final_url)
+            if official:
+                return official
+        parser = ProductPageParser()
+        parser.feed(html)
+        product = None
+        for block in parser.json_ld:
+            try:
+                product = self._find_product(json.loads(block))
+            except json.JSONDecodeError:
+                continue
+            if product:
+                break
+
+        offers = product.get("offers", {}) if product else {}
+        if isinstance(offers, list):
+            offers = offers[0] if offers else {}
+        title = (product or {}).get("name") or parser.meta.get("og:title")
+        image = (product or {}).get("image") or parser.meta.get("og:image")
+        if isinstance(image, list):
+            image = image[0] if image else None
+        if isinstance(image, dict):
+            image = image.get("url")
+        price = self._decimal(offers.get("price") or parser.meta.get("product:price:amount"))
+        original = self._decimal(parser.meta.get("product:original_price:amount"))
+        if not title or not image or price is None:
+            if "shopee.com.br" in (urlparse(final_url).hostname or ""):
+                raise ProductImportError(
+                    "O link é válido, mas a Shopee bloqueou título, imagem e preço para consultas externas. "
+                    "Essa integração precisa de acesso oficial à API da Shopee."
+                )
+            raise ProductImportError(
+                "Não consegui identificar título, imagem e preço. Tente o link completo da página do produto."
+            )
+        host = (urlparse(final_url).hostname or "").lower()
+        marketplace = "mercado_livre" if "mercado" in host or "meli.la" in host else "shopee"
+        match = re.search(r"(?:MLB-?|item/)([A-Za-z0-9]+)", final_url, re.IGNORECASE)
+        external_id = match.group(1) if match else hashlib.sha256(final_url.encode()).hexdigest()[:24]
+        discount = None
+        if original and original > price:
+            discount = int(((original - price) / original) * 100)
+        return ImportedProduct(
+            marketplace=marketplace,
+            external_id=external_id,
+            title=unescape(str(title)).strip(),
+            image_url=str(image),
+            product_url=final_url,
+            price=price,
+            original_price=original,
+            discount_percentage=discount,
+        )
