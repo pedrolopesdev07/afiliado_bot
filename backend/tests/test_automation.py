@@ -31,6 +31,8 @@ def rule(**overrides):
         "minimum_price": None,
         "maximum_price": None,
         "minimum_sales": 0,
+        "categories": [],
+        "store": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -39,13 +41,40 @@ def rule(**overrides):
 def test_score_accepts_matching_offer():
     score, details, accepted = score_product(product(), rule())
     assert accepted is True
-    assert score == 75
+    assert score == 30
     assert details["blocked_keywords"] == []
 
 
 def test_score_rejects_blocked_or_missing_keyword():
     assert score_product(product(title="Fone usado"), rule())[2] is False
     assert score_product(product(title="Notebook novo"), rule())[2] is False
+
+
+def test_main_product_ranks_above_high_commission_accessory():
+    search_rule = rule(required_keywords=["iphone 17"], search_term="iphone 17")
+    phone = product(
+        title="Apple iPhone 17 256GB", price=Decimal("7000"),
+        commission_rate=Decimal("10"), sales_count=1000, rating=Decimal("4.9"),
+        is_key_seller=True,
+    )
+    accessory = product(
+        title="Película para iPhone 17", price=Decimal("15"),
+        commission_rate=Decimal("50"), sales_count=1000, rating=Decimal("4.9"),
+    )
+    assert score_product(phone, search_rule)[0] > score_product(accessory, search_rule)[0]
+
+
+def test_score_applies_price_sales_rating_category_and_store_filters():
+    filtered_rule = rule(
+        minimum_price=Decimal("50"), maximum_price=Decimal("100"), minimum_sales=150,
+        minimum_rating=Decimal("4.5"), categories=["eletrônicos"], store="Loja Top",
+    )
+    matching = product(
+        rating=Decimal("4.8"), category_name="Eletrônicos",
+        shop_id="123", shop_name="Loja Top Oficial",
+    )
+    assert score_product(matching, filtered_rule)[2] is True
+    assert score_product(matching, rule(store="outra loja"))[2] is False
 
 
 def test_oauth_state_is_signed(monkeypatch):

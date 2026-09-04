@@ -39,6 +39,7 @@ async def test_shopee_normalizes_affiliate_offer(monkeypatch):
             "imageUrl": "https://example.test/image.jpg", "priceMin": "80.00",
             "priceDiscountRate": 20, "sales": 500, "ratingStar": 4.8,
             "commissionRate": "12.5%", "commission": "10.00",
+            "productCatIds": [100535, 100582, 100625],
         }]}}})
 
     transport = httpx.MockTransport(handler)
@@ -64,3 +65,5 @@ async def test_shopee_normalizes_affiliate_offer(monkeypatch):
     assert str(products[0].original_price) == "100.00"
     assert products[0].affiliate_url == "https://s.shopee.com.br/affiliate"
     assert str(products[0].commission_rate) == "12.5"
+    assert products[0].category_id == "100625"
+    assert products[0].category_ids == ["100535", "100582", "100625"]

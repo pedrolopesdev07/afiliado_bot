@@ -1,41 +1,622 @@
 "use client";
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Activity,
+  AlertTriangle,
+  Clock3,
+  Save,
+  Sparkles,
+  Zap,
+} from "lucide-react";
+import { PurpleSelect } from "@/components/purple-select";
+import { api } from "@/lib/api";
 
-import {useMutation,useQuery,useQueryClient} from "@tanstack/react-query";
-import {Activity,ExternalLink,Play,Plus,Power,Trash2} from "lucide-react";
-import {api} from "@/lib/api";
+type Settings = {
+  enabled: boolean;
+  minimum_interval_minutes: number;
+  maximum_interval_minutes: number;
+  hourly_limit: number;
+  allowed_start_minute: number;
+  allowed_end_minute: number;
+  minimum_offer_score: number;
+  copy_style: string;
+  repeat_block_days: number;
+};
+type AutomationStatus = {
+  last_scan_at: string | null;
+  next_scan_at: string | null;
+  last_send_at: string | null;
+  next_send_earliest_at: string | null;
+  next_send_latest_at: string | null;
+  worker_online: boolean;
+  scheduler_online: boolean;
+  rejection_reasons: Record<string, number>;
+  errors: {
+    id: string;
+    message: string;
+    details: Record<string, unknown>;
+    created_at: string;
+  }[];
+};
+type Rule = {
+  id: string;
+  name: string;
+  marketplace: string;
+  enabled: boolean;
+  categories: string[];
+  required_keywords: string[];
+  blocked_keywords: string[];
+  filters: Record<string, unknown>;
+  minimum_discount: number;
+  minimum_rating: number | null;
+  minimum_sales: number;
+  minimum_price: number | null;
+  maximum_price: number | null;
+  run_every_minutes: number;
+  bot_id: string | null;
+  destination_id: string | null;
+};
+type Destination = {
+  id: string;
+  bot_id: string;
+  name: string;
+  bot_can_post: boolean;
+};
+type Category = { external_id: string | null; name: string };
+const hhmm = (minutes: number) =>
+  `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+const minuteOfDay = (value: string) => {
+  const [h, m] = value.split(":").map(Number);
+  return h * 60 + m;
+};
+const parseNumber = (value: FormDataEntryValue | null) => {
+  const raw = String(value ?? "").trim();
+  if (!raw) return null;
+  const parsed = Number(
+    raw
+      .replace(/[^\d,.-]/g, "")
+      .replace(/\./g, "")
+      .replace(",", "."),
+  );
+  return Number.isFinite(parsed) ? parsed : null;
+};
+const formatMoney = (value: number | null) =>
+  value == null
+    ? ""
+    : new Intl.NumberFormat("pt-BR", {
+        style: "currency",
+        currency: "BRL",
+      }).format(value);
+function MoneyInput({ name, value }: { name: string; value: number | null }) {
+  return (
+    <input
+      name={name}
+      inputMode="decimal"
+      defaultValue={formatMoney(value)}
+      placeholder="R$ 0,00"
+      onFocus={(e) =>
+        (e.currentTarget.value = e.currentTarget.value.replace(/[^\d,]/g, ""))
+      }
+      onBlur={(e) =>
+        (e.currentTarget.value = formatMoney(
+          parseNumber(e.currentTarget.value),
+        ))
+      }
+    />
+  );
+}
 
-type Settings={enabled:boolean;operation_mode:"manual"|"automatic";minimum_interval_minutes:number;maximum_interval_minutes:number;hourly_limit:number;allowed_start_hour:number;allowed_end_hour:number;ai_enabled:boolean;minimum_offer_score:number;copy_style:string;bulk_enabled:boolean;bulk_quantity:number;bulk_hour:number;bulk_minute:number;bulk_last_run_at:string|null};
-type Rule={id:string;name:string;marketplace:string;minimum_discount:number;run_every_minutes:number;enabled:boolean;last_run_at:string|null;next_run_at:string|null};
-type Destination={id:string;bot_id:string;name:string;bot_can_post:boolean};
-type MlStatus={connected:boolean;external_user_id:string|null};
-type ShopeeStatus={configured:boolean};
+export default function Automation() {
+  const qc = useQueryClient(),
+    [categoryMode, setCategoryMode] = useState<string | null>(null);
+  const settings = useQuery({
+    queryKey: ["automation"],
+    queryFn: () => api<Settings>("/automation/settings"),
+  });
+  const rules = useQuery({
+    queryKey: ["rules"],
+    queryFn: () => api<Rule[]>("/mining-rules"),
+  });
+  const destinations = useQuery({
+    queryKey: ["destinations"],
+    queryFn: () => api<Destination[]>("/telegram-destinations"),
+  });
+  const categories = useQuery({
+    queryKey: ["categories", "shopee"],
+    queryFn: () =>
+      api<Category[]>("/marketplace-categories?marketplace=shopee"),
+  });
+  const runtime = useQuery({
+    queryKey: ["automation-status"],
+    queryFn: () => api<AutomationStatus>("/automation/status"),
+    refetchInterval: 10000,
+  });
+  const save = useMutation({
+    mutationFn: async ({
+      continuous,
+      rule,
+      id,
+    }: {
+      continuous: unknown;
+      rule: unknown;
+      id: string;
+    }) => {
+      await api(`/mining-rules/${id}`, {
+        method: "PUT",
+        body: JSON.stringify(rule),
+      });
+      return api("/automation/settings/continuous", {
+        method: "PUT",
+        body: JSON.stringify(continuous),
+      });
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["automation"] });
+      qc.invalidateQueries({ queryKey: ["rules"] });
+      qc.invalidateQueries({ queryKey: ["automation-status"] });
+    },
+  });
+  const data = settings.data,
+    rule = rules.data?.[0];
+  if (!data || !rule) return <p className="muted">Carregando automação...</p>;
+  const mode = categoryMode ?? String(rule.filters.category_mode ?? "random");
+  return (
+    <>
+      <div className="mb-8">
+        <p className="eyebrow">Central de controle</p>
+        <h1 className="mt-2 flex items-center gap-3 text-3xl font-black">
+          <Zap className="text-violet-400" />
+          Automação de ofertas
+        </h1>
+        <p className="muted mt-2">
+          Minera ofertas relevantes, publica diretamente no grupo e mantém o
+          histórico nos logs.
+        </p>
+      </div>
+      <RuntimePanel status={runtime.data} />
+      <form
+        className="card grid gap-7"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const v = new FormData(e.currentTarget),
+            destination = destinations.data?.find(
+              (x) => x.id === v.get("destination_id"),
+            ),
+            selected = categories.data?.find(
+              (x) => (x.external_id ?? x.name) === v.get("category"),
+            ),
+            minPrice = parseNumber(v.get("minimum_price")),
+            maxPrice = parseNumber(v.get("maximum_price"));
+          save.mutate({
+            id: rule.id,
+            continuous: {
+              enabled: v.get("enabled") === "on",
+              operation_mode: "automatic",
+              minimum_interval_minutes: Number(
+                v.get("minimum_interval_minutes"),
+              ),
+              maximum_interval_minutes: Number(
+                v.get("maximum_interval_minutes"),
+              ),
+              hourly_limit: Number(v.get("hourly_limit")),
+              run_all_day: false,
+              allowed_start_minute: minuteOfDay(String(v.get("allowed_start"))),
+              allowed_end_minute: minuteOfDay(String(v.get("allowed_end"))),
+              ai_enabled: false,
+              minimum_offer_score: Number(v.get("minimum_offer_score")),
+              copy_style: v.get("copy_style"),
+              repeat_block_days: Number(v.get("repeat_block_days")),
+            },
+            rule: {
+              ...rule,
+              name: "Automação inteligente",
+              marketplace: "shopee",
+              enabled: true,
+              categories:
+                mode === "specific" && selected
+                  ? [selected.external_id ?? selected.name]
+                  : [],
+              required_keywords: [],
+              blocked_keywords: [],
+              minimum_price: minPrice,
+              maximum_price: maxPrice,
+              minimum_discount: Number(v.get("minimum_discount")),
+              minimum_sales: Number(v.get("minimum_sales")),
+              minimum_rating: Number(v.get("minimum_rating")),
+              run_every_minutes: Number(v.get("scan_interval")),
+              bot_id: destination?.bot_id ?? null,
+              destination_id: destination?.id ?? null,
+              filters: {
+                category_mode: mode,
+                category_name: mode === "specific" ? selected?.name : null,
+                product_cat_id:
+                  mode === "specific" ? selected?.external_id : null,
+                minimum_price: minPrice,
+                maximum_price: maxPrice,
+                minimum_discount: Number(v.get("minimum_discount")),
+                minimum_sales: Number(v.get("minimum_sales")),
+                minimum_rating: Number(v.get("minimum_rating")),
+                minimum_commission_rate: Number(
+                  v.get("minimum_commission_rate"),
+                ),
+                minimum_commission_value: parseNumber(
+                  v.get("minimum_commission_value"),
+                ),
+                prefer_key_sellers: true,
+                sort_by: "relevance",
+              },
+            },
+          });
+        }}
+      >
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex gap-3">
+            <Sparkles className="text-emerald-400" />
+            <div>
+              <h2 className="font-bold">Automação inteligente</h2>
+              <p className="muted mt-1 text-xs">
+                Por padrão prioriza iPhones, consoles, TVs, air fryers e itens
+                fitness com boas vendas, avaliações e retorno.
+              </p>
+            </div>
+          </div>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              className="h-5 w-5"
+              name="enabled"
+              type="checkbox"
+              defaultChecked={data.enabled}
+            />
+            Ativa
+          </label>
+        </div>
+        <section>
+          <h3 className="mb-3 font-bold">Seleção das ofertas</h3>
+          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+            <label>
+              <span className="label">Categorias</span>
+              <PurpleSelect
+                ariaLabel="Categorias"
+                name="category_mode"
+                value={mode}
+                onChange={setCategoryMode}
+                options={[
+                  {
+                    value: "random",
+                    label: "Categorias relevantes aleatórias",
+                  },
+                  { value: "specific", label: "Categoria específica" },
+                ]}
+              />
+            </label>
+            {mode === "specific" && (
+              <label>
+                <span className="label">Categoria específica</span>
+                <PurpleSelect
+                  ariaLabel="Categoria específica"
+                  name="category"
+                  defaultValue={rule.categories[0] ?? ""}
+                  options={(categories.data ?? []).map((x) => ({
+                    value: x.external_id ?? x.name,
+                    label: x.name,
+                  }))}
+                />
+              </label>
+            )}
+            <label>
+              <span className="label">Preço mínimo</span>
+              <MoneyInput name="minimum_price" value={rule.minimum_price} />
+            </label>
+            <label>
+              <span className="label">Preço máximo</span>
+              <MoneyInput name="maximum_price" value={rule.maximum_price} />
+            </label>
+            <Percent
+              name="minimum_discount"
+              label="Desconto mínimo"
+              value={rule.minimum_discount ?? 10}
+            />
+            <label>
+              <span className="label">Compras mínimas</span>
+              <input
+                name="minimum_sales"
+                type="number"
+                min="0"
+                defaultValue={rule.minimum_sales ?? 100}
+              />
+            </label>
+            <label>
+              <span className="label">Avaliação mínima</span>
+              <input
+                name="minimum_rating"
+                type="number"
+                min="0"
+                max="5"
+                step="0.1"
+                defaultValue={rule.minimum_rating ?? 4.5}
+              />
+            </label>
+            <Percent
+              name="minimum_commission_rate"
+              label="Comissão mínima"
+              value={Number(rule.filters.minimum_commission_rate ?? 0)}
+            />
+            <label>
+              <span className="label">Retorno mínimo</span>
+              <MoneyInput
+                name="minimum_commission_value"
+                value={Number(rule.filters.minimum_commission_value ?? 10)}
+              />
+            </label>
+            <label>
+              <span className="label">Score mínimo de relevância</span>
+              <input
+                name="minimum_offer_score"
+                type="number"
+                min="0"
+                max="100"
+                defaultValue={data.minimum_offer_score ?? 70}
+              />
+            </label>
+          </div>
+        </section>
+        <section>
+          <h3 className="mb-3 font-bold">Horários e ritmo de publicação</h3>
+          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+            <label>
+              <span className="label">Horário de início</span>
+              <input
+                name="allowed_start"
+                type="time"
+                defaultValue={hhmm(data.allowed_start_minute)}
+              />
+            </label>
+            <label>
+              <span className="label">Horário de fim</span>
+              <input
+                name="allowed_end"
+                type="time"
+                defaultValue={hhmm(data.allowed_end_minute)}
+              />
+            </label>
+            <label>
+              <span className="label">Máximo por hora</span>
+              <input
+                name="hourly_limit"
+                type="number"
+                min="1"
+                max="100"
+                defaultValue={data.hourly_limit ?? 4}
+              />
+            </label>
+            <Timed
+              name="minimum_interval_minutes"
+              label="Intervalo mínimo"
+              value={data.minimum_interval_minutes ?? 15}
+            />
+            <Timed
+              name="maximum_interval_minutes"
+              label="Intervalo máximo (aleatório)"
+              value={data.maximum_interval_minutes ?? 45}
+            />
+            <Timed
+              name="scan_interval"
+              label="Buscar novas ofertas a cada"
+              value={rule.run_every_minutes ?? 30}
+            />
+            <label>
+              <span className="label">Não repetir no mesmo grupo por</span>
+              <input
+                name="repeat_block_days"
+                type="number"
+                min="0"
+                max="365"
+                defaultValue={data.repeat_block_days ?? 30}
+              />
+              <span className="muted mt-1 block text-xs">
+                dias · use 0 para permitir repetição
+              </span>
+            </label>
+            <label>
+              <span className="label">Destino</span>
+              <PurpleSelect
+                ariaLabel="Destino"
+                name="destination_id"
+                defaultValue={rule.destination_id ?? ""}
+                options={[
+                  { value: "", label: "Selecione um grupo" },
+                  ...(destinations.data ?? [])
+                    .filter((x) => x.bot_can_post)
+                    .map((x) => ({ value: x.id, label: x.name })),
+                ]}
+              />
+            </label>
+            <label>
+              <span className="label">Estilo da mensagem</span>
+              <PurpleSelect
+                ariaLabel="Estilo"
+                name="copy_style"
+                defaultValue={data.copy_style}
+                options={[
+                  { value: "casual", label: "Casual" },
+                  { value: "serious", label: "Sério" },
+                  { value: "funny", label: "Divertido" },
+                  { value: "minimalist", label: "Minimalista" },
+                ]}
+              />
+            </label>
+          </div>
+        </section>
+        {save.error && (
+          <p className="text-sm text-rose-400">{save.error.message}</p>
+        )}
+        {save.isSuccess && (
+          <p className="status-ok text-sm">
+            Configuração salva. Os envios aparecerão apenas no histórico de
+            logs.
+          </p>
+        )}
+        <button className="btn" disabled={save.isPending}>
+          <Save size={17} />
+          {save.isPending ? "Salvando..." : "Salvar automação"}
+        </button>
+      </form>
+    </>
+  );
+}
+function RuntimePanel({ status }: { status: AutomationStatus | undefined }) {
+  const date = (value: string | null) =>
+    value ? new Date(value).toLocaleString("pt-BR") : "Ainda não registrado";
+  const reasons = Object.entries(status?.rejection_reasons ?? {});
+  return (
+    <section className="card mb-6 grid gap-5">
+      <div className="flex items-center gap-2 font-bold">
+        <Activity size={18} className="text-emerald-400" />
+        Saúde e atividade da automação
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <Metric
+          label="Última mineração"
+          value={date(status?.last_scan_at ?? null)}
+        />
+        <Metric
+          label="Próxima mineração"
+          value={date(status?.next_scan_at ?? null)}
+        />
+        <Metric
+          label="Último envio"
+          value={date(status?.last_send_at ?? null)}
+        />
+        <Metric
+          label="Próximo envio estimado"
+          value={
+            status?.next_send_earliest_at
+              ? `${date(status.next_send_earliest_at)} até ${date(status.next_send_latest_at)}`
+              : "Aguardando primeiro envio"
+          }
+        />
+      </div>
+      <div className="flex flex-wrap gap-3">
+        <Health label="Worker" online={!!status?.worker_online} />
+        <Health label="Scheduler" online={!!status?.scheduler_online} />
+      </div>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div>
+          <h3 className="mb-2 flex items-center gap-2 text-sm font-bold">
+            <Clock3 size={15} />
+            Motivos da última rejeição
+          </h3>
+          {reasons.length ? (
+            <div className="flex flex-wrap gap-2">
+              {reasons.map(([reason, count]) => (
+                <span
+                  key={reason}
+                  className="rounded-full border border-violet-400/20 bg-violet-400/10 px-3 py-1 text-xs"
+                >
+                  {reason}: {count}
+                </span>
+              ))}
+            </div>
+          ) : (
+            <p className="muted text-xs">
+              Nenhuma rejeição registrada na última mineração.
+            </p>
+          )}
+        </div>
+        <div>
+          <h3 className="mb-2 flex items-center gap-2 text-sm font-bold">
+            <AlertTriangle size={15} />
+            Erros recentes
+          </h3>
+          {status?.errors.length ? (
+            <div className="grid gap-1">
+              {status.errors.slice(0, 3).map((error) => (
+                <p className="text-xs text-rose-300" key={error.id}>
+                  {date(error.created_at)} · {error.message}
+                  {error.details.error
+                    ? `: ${String(error.details.error)}`
+                    : ""}
+                </p>
+              ))}
+            </div>
+          ) : (
+            <p className="muted text-xs">
+              Nenhum erro recente do Telegram ou marketplace.
+            </p>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+function Metric({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-xl border border-violet-400/15 bg-violet-500/5 p-3">
+      <span className="muted text-xs">{label}</span>
+      <p className="mt-1 text-sm font-semibold">{value}</p>
+    </div>
+  );
+}
+function Health({ label, online }: { label: string; online: boolean }) {
+  return (
+    <span
+      className={`rounded-full border px-3 py-1 text-xs font-bold ${online ? "border-emerald-400/25 bg-emerald-400/10 text-emerald-300" : "border-rose-400/25 bg-rose-400/10 text-rose-300"}`}
+    >
+      {label}: {online ? "online" : "sem sinal"}
+    </span>
+  );
+}
 
-export default function Automation(){
- const qc=useQueryClient();
- const settings=useQuery({queryKey:["automation"],queryFn:()=>api<Settings>("/automation/settings")});
- const rules=useQuery({queryKey:["rules"],queryFn:()=>api<Rule[]>("/mining-rules")});
- const destinations=useQuery({queryKey:["destinations"],queryFn:()=>api<Destination[]>("/telegram-destinations")});
- const ml=useQuery({queryKey:["ml-status"],queryFn:()=>api<MlStatus>("/marketplaces/mercado-livre/status")});
- const shopee=useQuery({queryKey:["shopee-status"],queryFn:()=>api<ShopeeStatus>("/marketplaces/shopee/status")});
- const connect=useMutation({mutationFn:()=>api<{url:string}>("/marketplaces/mercado-livre/connect"),onSuccess:x=>location.assign(x.url)});
- const save=useMutation({mutationFn:(data:Settings)=>api("/automation/settings",{method:"PUT",body:JSON.stringify(data)}),onSuccess:()=>qc.invalidateQueries({queryKey:["automation"]})});
- const addRule=useMutation({mutationFn:(data:unknown)=>api("/mining-rules",{method:"POST",body:JSON.stringify(data)}),onSuccess:()=>qc.invalidateQueries({queryKey:["rules"]})});
- const remove=useMutation({mutationFn:(id:string)=>api(`/mining-rules/${id}`,{method:"DELETE"}),onSuccess:()=>qc.invalidateQueries({queryKey:["rules"]})});
- const run=useMutation({mutationFn:(id:string)=>api<{found:number;accepted:number}>(`/mining-rules/${id}/run`,{method:"POST"}),onSuccess:()=>{qc.invalidateQueries({queryKey:["rules"]});qc.invalidateQueries({queryKey:["candidates"]})}});
- return <>
-  <div className="mb-8"><p className="eyebrow">Central de controle</p><h1 className="mt-2 text-3xl font-black">Automação</h1><p className="muted mt-2">Busca oficial, curadoria e publicação controlada.</p></div>
-  <section className="card mb-7 flex flex-wrap items-center justify-between gap-4"><div><b>Mercado Livre</b><p className="muted text-sm mt-1">{ml.data?.connected?`Conta conectada · usuário ${ml.data.external_user_id}`:"Conecte por OAuth para usar a API oficial."}</p></div><button className="btn-secondary" disabled={connect.isPending||ml.data?.connected} onClick={()=>connect.mutate()}><ExternalLink size={16}/>{ml.data?.connected?"Conectado":"Conectar conta"}</button>{connect.error&&<p className="w-full text-sm text-rose-400">{connect.error.message}</p>}</section>
-  <section className="card mb-7"><b>Shopee Afiliados</b><p className="muted text-sm mt-1">{shopee.data?.configured?"API oficial configurada e pronta para buscas.":"Configure as credenciais da Shopee no ambiente do backend."}</p></section>
-  {settings.data&&<form className="card grid gap-5 mb-7" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget),[bulkHour,bulkMinute]=String(f.get("bulk_time")).split(":").map(Number);save.mutate({enabled:f.get("enabled")==="on",operation_mode:String(f.get("operation_mode")) as "manual"|"automatic",minimum_interval_minutes:Number(f.get("minimum_interval_minutes")),maximum_interval_minutes:Number(f.get("maximum_interval_minutes")),hourly_limit:Number(f.get("hourly_limit")),allowed_start_hour:Number(f.get("allowed_start_hour")),allowed_end_hour:Number(f.get("allowed_end_hour")),ai_enabled:false,minimum_offer_score:Number(f.get("minimum_offer_score")),copy_style:String(f.get("copy_style")),bulk_enabled:f.get("bulk_enabled")==="on",bulk_quantity:Number(f.get("bulk_quantity")),bulk_hour:bulkHour,bulk_minute:bulkMinute,bulk_last_run_at:settings.data.bulk_last_run_at})}}>
-   <div><b>Modos de automação</b><p className="muted mt-1 text-xs">Ative o automático contínuo, o lote diário ou os dois separadamente.</p></div>
-   <div className="rounded-2xl border border-violet-400/20 bg-violet-500/5 p-5"><div className="flex items-start justify-between gap-4"><div className="flex items-center gap-3"><Power className={settings.data.enabled?"text-emerald-400":"text-zinc-500"}/><div><b>Automático contínuo</b><p className="muted mt-1 text-xs">Minera nos intervalos configurados e publica respeitando horário e limite por hora.</p></div></div><input className="w-5" name="enabled" type="checkbox" defaultChecked={settings.data.enabled}/></div></div>
-   <div className="grid md:grid-cols-3 gap-4"><label><span className="label">Aprovação das ofertas</span><select name="operation_mode" defaultValue={settings.data.operation_mode}><option value="manual">Revisão manual antes do envio</option><option value="automatic">Autoprovação + envio ao grupo</option></select></label><label><span className="label">Intervalo mínimo</span><input name="minimum_interval_minutes" type="number" min="1" defaultValue={settings.data.minimum_interval_minutes}/></label><label><span className="label">Intervalo máximo</span><input name="maximum_interval_minutes" type="number" min="1" defaultValue={settings.data.maximum_interval_minutes}/></label><label><span className="label">Limite por hora</span><input name="hourly_limit" type="number" min="1" defaultValue={settings.data.hourly_limit}/></label><label><span className="label">Início</span><input name="allowed_start_hour" type="number" min="0" max="23" defaultValue={settings.data.allowed_start_hour}/></label><label><span className="label">Fim</span><input name="allowed_end_hour" type="number" min="0" max="23" defaultValue={settings.data.allowed_end_hour}/></label><label><span className="label">Score mínimo</span><input name="minimum_offer_score" type="number" min="0" max="100" defaultValue={settings.data.minimum_offer_score}/></label><label><span className="label">Estilo da copy</span><select name="copy_style" defaultValue={settings.data.copy_style}><option value="casual">Casual</option><option value="serious">Sério</option><option value="funny">Divertido</option><option value="minimalist">Minimalista</option></select></label></div>
-   <div className="rounded-2xl border border-violet-400/20 bg-violet-500/5 p-5"><div className="flex items-start justify-between gap-4"><div><b>Lote diário</b><p className="muted mt-1 text-xs">Modo independente: minera e publica um lote uma vez por dia no horário escolhido.</p></div><input className="w-5" name="bulk_enabled" type="checkbox" defaultChecked={settings.data.bulk_enabled}/></div><div className="mt-4 grid gap-4 md:grid-cols-2"><label><span className="label">Quantidade no lote</span><input name="bulk_quantity" type="number" min="1" max="50" defaultValue={settings.data.bulk_quantity}/></label><label><span className="label">Horário do lote</span><input name="bulk_time" type="time" required defaultValue={`${String(settings.data.bulk_hour).padStart(2,"0")}:${String(settings.data.bulk_minute).padStart(2,"0")}`}/></label></div>{settings.data.bulk_last_run_at&&<p className="muted mt-3 text-xs">Último lote: {new Date(settings.data.bulk_last_run_at).toLocaleString("pt-BR")}</p>}</div>
-   {save.error&&<p className="text-sm text-rose-400">{save.error.message}</p>}
-   <button className="btn" disabled={save.isPending}>{save.isPending?"Salvando...":"Salvar configurações"}</button>
-  </form>}
-  <div className="grid lg:grid-cols-[.8fr_1.2fr] gap-6"><form className="card grid gap-4 content-start" onSubmit={e=>{e.preventDefault();const form=e.currentTarget,f=new FormData(form),destination=destinations.data?.find(x=>x.id===f.get("destination_id"));addRule.mutate({name:f.get("name"),marketplace:f.get("marketplace"),minimum_discount:Number(f.get("minimum_discount")),run_every_minutes:Number(f.get("run_every_minutes")),categories:String(f.get("category")).split(",").map(x=>x.trim()).filter(Boolean),required_keywords:String(f.get("required_keywords")).split(",").map(x=>x.trim()).filter(Boolean),blocked_keywords:String(f.get("blocked_keywords")).split(",").map(x=>x.trim()).filter(Boolean),minimum_sales:0,enabled:true,bot_id:destination?.bot_id||null,destination_id:destination?.id||null},{onSuccess:()=>form.reset()})}}><h2 className="font-bold flex gap-2"><Plus size={18}/>Nova fonte</h2><select name="marketplace"><option value="shopee">Shopee</option><option value="mercado_livre">Mercado Livre</option></select><input name="name" placeholder="Ex.: Eletrônicos acima de 30%" required/><input name="category" placeholder="Categoria/ID (opcional)"/><input name="required_keywords" placeholder="Palavras obrigatórias, separadas por vírgula"/><input name="blocked_keywords" placeholder="Palavras bloqueadas, separadas por vírgula"/><select name="destination_id"><option value="">Somente revisão manual</option>{destinations.data?.filter(x=>x.bot_can_post).map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select><div className="grid grid-cols-2 gap-3"><input name="minimum_discount" type="number" min="0" max="100" defaultValue="0"/><input name="run_every_minutes" type="number" min="5" defaultValue="60"/></div><button className="btn" disabled={addRule.isPending}>Criar fonte</button>{addRule.error&&<p className="text-sm text-rose-400">{addRule.error.message}</p>}</form>
-   <section className="grid gap-3 content-start">{rules.data?.map(r=><div className="card" key={r.id}><div className="flex justify-between items-start gap-4"><div><b>{r.name}</b><p className="muted text-sm mt-1">{r.marketplace==="shopee"?"Shopee":"Mercado Livre"} · ≥ {r.minimum_discount}% · a cada {r.run_every_minutes} min</p><p className="muted text-xs mt-2">{r.last_run_at?`Última busca: ${new Date(r.last_run_at).toLocaleString("pt-BR")}`:"Ainda não executada"}</p></div><div className="flex gap-2"><button title="Executar agora" className="btn-secondary p-3" disabled={run.isPending} onClick={()=>run.mutate(r.id)}><Play size={16}/></button><button title="Remover" className="btn-danger p-3" onClick={()=>remove.mutate(r.id)}><Trash2 size={16}/></button></div></div>{run.data&&<p className="status-ok text-xs mt-3">Busca concluída: {run.data.found} encontrados, {run.data.accepted} aceitos.</p>}{run.error&&<p className="text-rose-400 text-xs mt-3">{run.error.message}</p>}</div>)}{!rules.data?.length&&<div className="card muted text-center py-10"><Activity className="mx-auto mb-3"/>Nenhuma fonte configurada.</div>}</section>
-  </div>
- </>
+function Percent({
+  name,
+  label,
+  value,
+}: {
+  name: string;
+  label: string;
+  value: number;
+}) {
+  return (
+    <label>
+      <span className="label">{label}</span>
+      <div className="relative">
+        <input
+          className="pr-10"
+          name={name}
+          type="number"
+          min="0"
+          max="100"
+          step="0.1"
+          defaultValue={value}
+        />
+        <span className="pointer-events-none absolute right-4 top-3.5 text-zinc-400">
+          %
+        </span>
+      </div>
+    </label>
+  );
+}
+function Timed({
+  name,
+  label,
+  value,
+}: {
+  name: string;
+  label: string;
+  value: number;
+}) {
+  return (
+    <label>
+      <span className="label">{label}</span>
+      <input
+        name={name}
+        type="number"
+        min="1"
+        max="10080"
+        defaultValue={value}
+      />
+      <span className="muted mt-1 block text-xs">minutos</span>
+    </label>
+  );
 }

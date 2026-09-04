@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -11,9 +11,13 @@ from app.core.config import get_settings as app_settings
 from app.db.base import (
     AutomationSettings,
     CandidateStatus,
+    MarketplaceCategory,
     MercadoLivreCredential,
     MiningRule,
     ProductCandidate,
+    Publication,
+    PublicationStatus,
+    ScanRun,
     SystemEvent,
     TelegramDestination,
     User,
@@ -27,10 +31,13 @@ from app.schemas import (
     CandidateCreate,
     CandidateOut,
     CandidateReject,
+    ContinuousAutomationIn,
+    MarketplaceCategoryOut,
     MiningRuleIn,
     MiningRuleOut,
     MiningRunIn,
     OfferOut,
+    ScheduledAutomationIn,
 )
 from app.services.automation import (
     message_for,
@@ -49,6 +56,20 @@ from app.services.mercado_livre_auth import (
 )
 
 router = APIRouter()
+
+
+@router.get("/marketplace-categories", response_model=list[MarketplaceCategoryOut])
+async def list_marketplace_categories(
+    marketplace: str = "shopee",
+    _: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    return (await session.scalars(
+        select(MarketplaceCategory).where(
+            MarketplaceCategory.marketplace == marketplace,
+            MarketplaceCategory.active.is_(True),
+        ).order_by(MarketplaceCategory.sort_order, MarketplaceCategory.name)
+    )).all()
 
 
 @router.get("/marketplaces/mercado-livre/status")
@@ -105,6 +126,58 @@ async def settings_for(user: User, session: AsyncSession) -> AutomationSettings:
     return item
 
 
+async def default_rule_for(user: User, session: AsyncSession) -> MiningRule:
+    item = (await session.scalars(
+        select(MiningRule)
+        .where(
+            MiningRule.user_id == user.id,
+            MiningRule.name == "Automação inteligente",
+        )
+        .order_by(MiningRule.created_at)
+    )).first()
+    if item:
+        return item
+    destination = (await session.scalars(select(TelegramDestination).where(
+        TelegramDestination.user_id == user.id,
+        TelegramDestination.active.is_(True),
+        TelegramDestination.bot_can_post.is_(True),
+    ).order_by(TelegramDestination.created_at))).first()
+    item = MiningRule(
+        user_id=user.id,
+        name="Automação inteligente",
+        marketplace="shopee",
+        enabled=True,
+        categories=[],
+        required_keywords=[],
+        blocked_keywords=[],
+        minimum_discount=10,
+        minimum_rating=4.5,
+        minimum_sales=100,
+        run_every_minutes=30,
+        bot_id=destination.bot_id if destination else None,
+        destination_id=destination.id if destination else None,
+        filters={
+            "category_mode": "random",
+            "minimum_discount": 10,
+            "minimum_sales": 100,
+            "minimum_rating": 4.5,
+            "minimum_commission_value": 10,
+            "prefer_key_sellers": True,
+            "sort_by": "relevance",
+        },
+    )
+    session.add(item)
+    await session.flush()
+    await session.execute(
+        update(MiningRule)
+        .where(MiningRule.user_id == user.id, MiningRule.id != item.id)
+        .values(enabled=False)
+    )
+    await session.commit()
+    await session.refresh(item)
+    return item
+
+
 @router.get("/automation/settings", response_model=AutomationSettingsOut)
 async def get_settings(
     user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
@@ -120,12 +193,12 @@ async def update_settings(
 ):
     if data.maximum_interval_minutes < data.minimum_interval_minutes:
         raise HTTPException(422, "O intervalo máximo deve ser maior ou igual ao mínimo")
-    if data.bulk_enabled and data.operation_mode.value != "automatic":
+    if data.scheduled_send_enabled and data.operation_mode.value != "automatic":
         raise HTTPException(422, "O envio em massa exige Autoprovação + envio.")
     item = await settings_for(user, session)
     for key, value in data.model_dump().items():
         setattr(item, key, value)
-    if (data.enabled or data.bulk_enabled) and data.operation_mode.value == "automatic":
+    if data.enabled and data.operation_mode.value == "automatic":
         destination = (await session.scalars(select(TelegramDestination).where(
             TelegramDestination.user_id == user.id,
             TelegramDestination.active.is_(True),
@@ -157,17 +230,96 @@ async def update_settings(
     return item
 
 
+@router.put("/automation/settings/continuous", response_model=AutomationSettingsOut)
+async def update_continuous_settings(
+    data: ContinuousAutomationIn,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    if data.maximum_interval_minutes < data.minimum_interval_minutes:
+        raise HTTPException(422, "O intervalo máximo deve ser maior ou igual ao mínimo")
+    item = await settings_for(user, session)
+    if data.enabled and data.operation_mode.value == "automatic":
+        destination = (await session.scalars(select(TelegramDestination).where(
+            TelegramDestination.user_id == user.id,
+            TelegramDestination.active.is_(True),
+            TelegramDestination.bot_can_post.is_(True),
+        ).order_by(TelegramDestination.created_at))).first()
+        if not destination:
+            raise HTTPException(422, "Conecte um canal com permissão antes da publicação automática.")
+        rules = (await session.scalars(select(MiningRule).where(
+            MiningRule.user_id == user.id, MiningRule.enabled.is_(True),
+        ))).all()
+        for rule in rules:
+            if not rule.destination_id:
+                rule.destination_id, rule.bot_id = destination.id, destination.bot_id
+    for key, value in data.model_dump().items():
+        setattr(item, key, value)
+    session.add(SystemEvent(user_id=user.id, code="CONTINUOUS_AUTOMATION_UPDATED",
+        message="Automação contínua atualizada", details={"enabled": data.enabled}))
+    await session.commit()
+    await session.refresh(item)
+    return item
+
+
+@router.put("/automation/settings/schedule", response_model=AutomationSettingsOut)
+async def update_scheduled_settings(
+    data: ScheduledAutomationIn,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    item = await settings_for(user, session)
+    slots = data.model_dump(mode="json")["scheduled_slots"]
+    item.scheduled_slots = slots
+    item.scheduled_send_enabled = any(slot["active"] for slot in slots)
+    if slots:
+        item.scheduled_send_hour = slots[0]["hour"]
+        item.scheduled_send_minute = slots[0]["minute"]
+        item.scheduled_send_quantity = slots[0]["quantity"]
+    session.add(SystemEvent(user_id=user.id, code="SCHEDULED_AUTOMATION_UPDATED",
+        message="Agendamento de ofertas atualizado",
+        details={"schedules": len(slots)}))
+    await session.commit()
+    await session.refresh(item)
+    return item
+
+
 @router.get("/mining-rules", response_model=list[MiningRuleOut])
 async def list_rules(
     user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
 ):
-    return (
-        await session.scalars(
-            select(MiningRule)
-            .where(MiningRule.user_id == user.id)
-            .order_by(MiningRule.created_at.desc())
-        )
-    ).all()
+    return [await default_rule_for(user, session)]
+
+
+@router.put("/mining-rules/{rule_id}", response_model=MiningRuleOut)
+async def update_rule(
+    rule_id: UUID,
+    data: MiningRuleIn,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    item = await session.get(MiningRule, rule_id)
+    if not item or item.user_id != user.id:
+        raise HTTPException(404, "Regra não encontrada")
+    if data.maximum_price is not None and data.minimum_price is not None:
+        if data.maximum_price < data.minimum_price:
+            raise HTTPException(422, "O preço máximo deve ser maior ou igual ao mínimo.")
+    for key, value in data.model_dump().items():
+        setattr(item, key, value)
+    await session.execute(
+        update(MiningRule)
+        .where(MiningRule.user_id == user.id, MiningRule.id != item.id)
+        .values(enabled=False)
+    )
+    session.add(SystemEvent(
+        user_id=user.id,
+        code="AUTOMATION_FILTERS_UPDATED",
+        message="Filtros da automação inteligente atualizados",
+        details={"rule_id": str(item.id)},
+    ))
+    await session.commit()
+    await session.refresh(item)
+    return item
 
 
 @router.post("/mining-rules", response_model=MiningRuleOut, status_code=201)
@@ -189,8 +341,12 @@ async def run_enabled_rules(
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    limit = data.limit if data else 20
+    limit = data.limit if data else 50
     force_review = data.force_review if data else False
+    filtered = bool(data and data.search_mode == "filtered")
+    if data and data.minimum_price is not None and data.maximum_price is not None:
+        if data.maximum_price < data.minimum_price:
+            raise HTTPException(422, "O preço máximo deve ser maior ou igual ao mínimo.")
     created_default = False
     automation = await settings_for(user, session)
     destination = (await session.scalars(select(TelegramDestination).where(
@@ -207,11 +363,14 @@ async def run_enabled_rules(
         MiningRule.user_id == user.id,
         MiningRule.enabled.is_(True),
     ).order_by(MiningRule.created_at))).all()
+    if filtered and data and data.marketplace:
+        rules = [rule for rule in rules if rule.marketplace == data.marketplace]
     if not rules:
+        marketplace = data.marketplace if filtered and data and data.marketplace else "shopee"
         default_rule = MiningRule(
             user_id=user.id,
-            name="Melhores ofertas Shopee",
-            marketplace="shopee",
+            name=f"Busca {marketplace.replace('_', ' ').title()}",
+            marketplace=marketplace,
             enabled=True,
             categories=[],
             required_keywords=[],
@@ -235,10 +394,47 @@ async def run_enabled_rules(
         await session.commit()
     found = accepted = 0
     failures = []
+    scan_filters = None
+    if filtered and data:
+        category = None
+        if data.category and data.marketplace == "shopee":
+            category = (await session.execute(select(MarketplaceCategory).where(
+                MarketplaceCategory.marketplace == "shopee",
+                MarketplaceCategory.name == data.category,
+                MarketplaceCategory.active.is_(True),
+            ))).scalar_one_or_none()
+        keywords = [data.product_type] if data.product_type else []
+        search_keywords = list(keywords)
+        if data.category and not data.product_type and not (category and category.external_id):
+            search_keywords.append(data.category)
+        scan_filters = {
+            "required_keywords": keywords,
+            "search_keywords": search_keywords,
+            "categories": [],
+            "category_name": data.category,
+            "product_cat_id": category.external_id if category else None,
+            "store": data.store,
+            "shop_id": data.store if data.store and data.store.isdigit() else None,
+            "minimum_price": data.minimum_price,
+            "maximum_price": data.maximum_price,
+            "minimum_discount": data.minimum_discount or 0,
+            "minimum_sales": data.minimum_sales or 0,
+            "minimum_rating": data.minimum_rating,
+            "minimum_commission_rate": data.minimum_commission_rate,
+            "minimum_commission_value": data.minimum_commission_value,
+            "search_term": data.product_type,
+            "only_main_product": data.only_main_product,
+            "prefer_key_sellers": data.prefer_key_sellers,
+            "sort_by": data.sort_by,
+        }
+    candidate_ids = []
     for rule in rules:
-        run = await scan_rule(session, rule, limit=limit, force_review=force_review)
+        run = await scan_rule(
+            session, rule, limit=limit, force_review=force_review, filters=scan_filters
+        )
         found += run.items_found
         accepted += run.items_accepted
+        candidate_ids.extend(getattr(run, "candidate_ids", []))
         if run.status.value == "failed":
             failures.append({"rule_id": str(rule.id), "name": rule.name, "error": run.error_message})
     if len(failures) == len(rules):
@@ -248,6 +444,8 @@ async def run_enabled_rules(
         "rules_run": len(rules), "found": found, "accepted": accepted,
         "failures": failures, "created_default": created_default,
         "sent": sent, "requested_limit": limit, "force_review": force_review,
+        "search_mode": data.search_mode if data else "automatic",
+        "candidate_ids": candidate_ids,
     }
 
 
@@ -469,3 +667,69 @@ async def events(user: User = Depends(current_user), session: AsyncSession = Dep
         }
         for x in items
     ]
+
+
+@router.get("/automation/status")
+async def automation_status(
+    user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+):
+    now = datetime.now(UTC)
+    settings = await settings_for(user, session)
+    rule = await default_rule_for(user, session)
+    last_scan = (await session.scalars(
+        select(ScanRun).where(ScanRun.user_id == user.id)
+        .order_by(ScanRun.started_at.desc()).limit(1)
+    )).first()
+    last_publication = (await session.scalars(
+        select(Publication)
+        .join(TelegramDestination, TelegramDestination.id == Publication.destination_id)
+        .where(
+            TelegramDestination.user_id == user.id,
+            Publication.status == PublicationStatus.sent,
+        )
+        .order_by(Publication.sent_at.desc()).limit(1)
+    )).first()
+    last_scan_event = (await session.scalars(
+        select(SystemEvent).where(
+            SystemEvent.user_id == user.id,
+            SystemEvent.code == "SCAN_COMPLETED",
+        ).order_by(SystemEvent.created_at.desc()).limit(1)
+    )).first()
+    errors = (await session.scalars(
+        select(SystemEvent).where(
+            SystemEvent.user_id == user.id,
+            SystemEvent.severity == "error",
+        ).order_by(SystemEvent.created_at.desc()).limit(10)
+    )).all()
+    heartbeat_limit = now - timedelta(minutes=3)
+    last_sent_at = last_publication.sent_at if last_publication else None
+    return {
+        "enabled": settings.enabled,
+        "last_scan_at": last_scan.finished_at if last_scan else rule.last_run_at,
+        "next_scan_at": rule.next_run_at,
+        "last_send_at": last_sent_at,
+        "next_send_earliest_at": (
+            last_sent_at + timedelta(minutes=settings.minimum_interval_minutes)
+            if last_sent_at else None
+        ),
+        "next_send_latest_at": (
+            last_sent_at + timedelta(minutes=settings.maximum_interval_minutes)
+            if last_sent_at else None
+        ),
+        "worker_online": bool(
+            settings.last_worker_heartbeat_at
+            and settings.last_worker_heartbeat_at >= heartbeat_limit
+        ),
+        "scheduler_online": bool(
+            settings.last_scheduler_heartbeat_at
+            and settings.last_scheduler_heartbeat_at >= heartbeat_limit
+        ),
+        "last_worker_heartbeat_at": settings.last_worker_heartbeat_at,
+        "last_scheduler_heartbeat_at": settings.last_scheduler_heartbeat_at,
+        "rejection_reasons": (last_scan_event.details or {}).get("rejections", {})
+        if last_scan_event else {},
+        "errors": [{
+            "id": str(event.id), "message": event.message,
+            "details": event.details, "created_at": event.created_at,
+        } for event in errors],
+    }

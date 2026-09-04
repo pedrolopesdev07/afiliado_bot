@@ -3,7 +3,7 @@ import hashlib
 import json
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 import httpx
@@ -33,6 +33,10 @@ class NormalizedProduct:
     affiliate_url: str | None = None
     commission_rate: Decimal | None = None
     estimated_commission: Decimal | None = None
+    shop_id: str | None = None
+    shop_name: str | None = None
+    category_ids: list[str] = field(default_factory=list)
+    is_key_seller: bool = False
 
 
 class MarketplaceProvider(ABC):
@@ -46,7 +50,9 @@ class MercadoLivreProvider(MarketplaceProvider):
     api_url = "https://api.mercadolibre.com"
 
     async def search_offers(self, filters: dict, access_token: str) -> list[NormalizedProduct]:
-        params: dict[str, str | int] = {"limit": min(int(filters.get("limit", 50)), 50)}
+        page = max(int(filters.get("page", 1)), 1)
+        page_limit = min(int(filters.get("limit", 50)), 50)
+        params: dict[str, str | int] = {"limit": page_limit, "offset": (page - 1) * page_limit}
         categories = filters.get("categories") or []
         keywords = filters.get("required_keywords") or []
         if categories:
@@ -100,6 +106,16 @@ class MercadoLivreProvider(MarketplaceProvider):
                     stock_quantity=item.get("available_quantity"),
                     category_id=item.get("category_id"),
                     category_name=category_names.get(str(item.get("category_id"))),
+                    shop_id=(
+                        str(item["seller"]["id"])
+                        if isinstance(item.get("seller"), dict) and item["seller"].get("id")
+                        else None
+                    ),
+                    shop_name=(
+                        str(item["seller"].get("nickname") or "") or None
+                        if isinstance(item.get("seller"), dict)
+                        else None
+                    ),
                 )
             )
         return products
@@ -107,11 +123,11 @@ class MercadoLivreProvider(MarketplaceProvider):
 
 class ShopeeProvider(MarketplaceProvider):
     query = """
-    query ProductOffers($keyword: String, $shopId: Int64, $itemId: Int64, $page: Int!, $limit: Int!) {
-      productOfferV2(keyword: $keyword, shopId: $shopId, itemId: $itemId, listType: 2, sortType: 5, page: $page, limit: $limit) {
+    query ProductOffers($keyword: String, $shopId: Int64, $itemId: Int64, $productCatId: Int, $isKeySeller: Boolean, $page: Int!, $limit: Int!) {
+      productOfferV2(keyword: $keyword, shopId: $shopId, itemId: $itemId, productCatId: $productCatId, isKeySeller: $isKeySeller, listType: 2, sortType: 5, page: $page, limit: $limit) {
         nodes {
           itemId productName productLink offerLink imageUrl priceMin priceMax
-          priceDiscountRate sales ratingStar commissionRate commission shopId shopName
+          priceDiscountRate sales ratingStar commissionRate commission shopId shopName productCatIds
         }
         pageInfo { page limit hasNextPage }
       }
@@ -143,6 +159,10 @@ class ShopeeProvider(MarketplaceProvider):
             "keyword": " ".join(str(value) for value in keywords) or None,
             "shopId": int(filters["shop_id"]) if filters.get("shop_id") else None,
             "itemId": int(filters["item_id"]) if filters.get("item_id") else None,
+            "productCatId": (
+                int(filters["product_cat_id"]) if filters.get("product_cat_id") else None
+            ),
+            "isKeySeller": filters.get("is_key_seller"),
             "page": min(max(int(filters.get("page", 1)), 1), 100),
             "limit": min(max(int(filters.get("limit", 50)), 1), 50),
         }
@@ -181,6 +201,7 @@ class ShopeeProvider(MarketplaceProvider):
                 (price / (Decimal(1) - Decimal(discount) / Decimal(100))).quantize(Decimal("0.01"))
                 if 0 < discount < 100 else None
             )
+            category_ids = [str(value) for value in (item.get("productCatIds") or [])]
             products.append(NormalizedProduct(
                 marketplace="shopee", external_id=str(item_id), title=str(title),
                 image_url=str(item.get("imageUrl") or ""),
@@ -192,6 +213,11 @@ class ShopeeProvider(MarketplaceProvider):
                 rating=_decimal_or_none(item.get("ratingStar")),
                 commission_rate=_rate_or_none(item.get("commissionRate")),
                 estimated_commission=_decimal_or_none(item.get("commission")),
+                shop_id=str(item.get("shopId")) if item.get("shopId") is not None else None,
+                shop_name=str(item.get("shopName") or "") or None,
+                category_id=category_ids[-1] if category_ids else None,
+                category_ids=category_ids,
+                is_key_seller=bool(filters.get("is_key_seller")),
             ))
         return products
 

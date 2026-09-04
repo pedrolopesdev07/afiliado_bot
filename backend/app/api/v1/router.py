@@ -1,8 +1,9 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -32,6 +33,7 @@ from app.schemas import (
     LoginIn,
     OfferCreate,
     OfferImportIn,
+    OfferLogOut,
     OfferOut,
     OfferUpdate,
     PublicationCreate,
@@ -233,6 +235,62 @@ async def offers(_: User = Depends(current_user), session: AsyncSession = Depend
     ).all()
 
 
+@router.get("/logs", response_model=list[OfferLogOut])
+async def offer_logs(_: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
+    offers_list = (
+        await session.scalars(
+            select(Offer).options(selectinload(Offer.product)).order_by(Offer.created_at.desc())
+        )
+    ).all()
+    sent_publications = (
+        await session.scalars(
+            select(Publication)
+            .where(Publication.status == PublicationStatus.sent)
+            .order_by(Publication.sent_at.desc(), Publication.created_at.desc())
+        )
+    ).all()
+    latest_publication_by_offer = {}
+    for publication in sent_publications:
+        latest_publication_by_offer.setdefault(publication.offer_id, publication)
+    bot_ids = {item.bot_id for item in latest_publication_by_offer.values()}
+    destination_ids = {item.destination_id for item in latest_publication_by_offer.values()}
+    bots = {
+        item.id: item.name
+        for item in (await session.scalars(select(TelegramBot).where(TelegramBot.id.in_(bot_ids)))).all()
+    } if bot_ids else {}
+    destinations = {
+        item.id: item.name
+        for item in (await session.scalars(select(TelegramDestination).where(
+            TelegramDestination.id.in_(destination_ids)
+        ))).all()
+    } if destination_ids else {}
+
+    return [
+        OfferLogOut(
+            id=offer.id,
+            name=offer.product.title,
+            value=offer.price_snapshot,
+            status="published"
+            if offer.status == OfferStatus.published or offer.id in latest_publication_by_offer
+            else "not_published",
+            mined_at=offer.created_at,
+            posted_at=(latest_publication_by_offer[offer.id].sent_at
+                       or latest_publication_by_offer[offer.id].created_at)
+            if offer.id in latest_publication_by_offer else None,
+            potential_return=offer.estimated_direct_commission,
+            bot_id=latest_publication_by_offer[offer.id].bot_id
+            if offer.id in latest_publication_by_offer else None,
+            bot_name=bots.get(latest_publication_by_offer[offer.id].bot_id)
+            if offer.id in latest_publication_by_offer else None,
+            destination_id=latest_publication_by_offer[offer.id].destination_id
+            if offer.id in latest_publication_by_offer else None,
+            destination_name=destinations.get(latest_publication_by_offer[offer.id].destination_id)
+            if offer.id in latest_publication_by_offer else None,
+        )
+        for offer in offers_list
+    ]
+
+
 @router.post("/offers", response_model=OfferOut, status_code=201)
 async def create_offer(
     data: OfferCreate, _: User = Depends(current_user), session: AsyncSession = Depends(get_session)
@@ -400,16 +458,47 @@ async def send_publication(
 
 @router.get("/dashboard/summary")
 async def dashboard(
-    user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+    days: int = Query(default=7),
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
 ):
-    async def count(model, where=None):
-        stmt = select(model)
-        stmt = stmt.where(where) if where is not None else stmt
-        return len((await session.scalars(stmt)).all())
+    if days not in {1, 7, 15, 30, 365}:
+        raise HTTPException(422, "Período inválido. Use 1, 7, 15, 30 ou 365 dias.")
+
+    cutoff = datetime.now(UTC) - timedelta(days=days)
+    publications_query = (
+        select(
+            func.count(Publication.id),
+            func.coalesce(func.sum(Offer.estimated_direct_commission), Decimal("0.00")),
+        )
+        .join(Offer, Offer.id == Publication.offer_id)
+        .join(TelegramBot, TelegramBot.id == Publication.bot_id)
+        .where(
+            TelegramBot.user_id == user.id,
+            Publication.status == PublicationStatus.sent,
+            Publication.sent_at >= cutoff,
+        )
+    )
+    publication_count, potential_commission = (await session.execute(publications_query)).one()
+
+    async def count(stmt):
+        return await session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
 
     return {
-        "bots": await count(TelegramBot, TelegramBot.user_id == user.id),
-        "destinations": await count(TelegramDestination, TelegramDestination.user_id == user.id),
-        "offers": await count(Offer),
-        "publications": await count(Publication),
+        "period_days": days,
+        "bots": await count(select(TelegramBot.id).where(TelegramBot.user_id == user.id)),
+        "destinations": await count(select(TelegramDestination.id).where(TelegramDestination.user_id == user.id)),
+        "offers": await count(
+            select(Offer.id)
+            .join(Publication)
+            .join(TelegramBot)
+            .where(
+                TelegramBot.user_id == user.id,
+                Publication.status == PublicationStatus.sent,
+                Publication.sent_at >= cutoff,
+            )
+            .distinct()
+        ),
+        "publications": publication_count,
+        "potential_commission": potential_commission,
     }

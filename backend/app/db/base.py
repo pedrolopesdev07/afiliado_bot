@@ -219,16 +219,21 @@ class AutomationSettings(Base, TimestampMixin):
     minimum_interval_minutes: Mapped[int] = mapped_column(Integer, default=15)
     maximum_interval_minutes: Mapped[int] = mapped_column(Integer, default=45)
     hourly_limit: Mapped[int] = mapped_column(Integer, default=4)
-    allowed_start_hour: Mapped[int] = mapped_column(Integer, default=8)
-    allowed_end_hour: Mapped[int] = mapped_column(Integer, default=22)
+    run_all_day: Mapped[bool] = mapped_column(Boolean, default=True)
+    allowed_start_minute: Mapped[int] = mapped_column(Integer, default=8 * 60)
+    allowed_end_minute: Mapped[int] = mapped_column(Integer, default=22 * 60)
     ai_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     minimum_offer_score: Mapped[int] = mapped_column(Integer, default=70)
     copy_style: Mapped[CopyStyle] = mapped_column(Enum(CopyStyle), default=CopyStyle.casual)
-    bulk_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
-    bulk_quantity: Mapped[int] = mapped_column(Integer, default=10)
-    bulk_hour: Mapped[int] = mapped_column(Integer, default=12)
-    bulk_minute: Mapped[int] = mapped_column(Integer, default=0)
-    bulk_last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    scheduled_send_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    scheduled_send_hour: Mapped[int] = mapped_column(Integer, default=12)
+    scheduled_send_minute: Mapped[int] = mapped_column(Integer, default=0)
+    scheduled_send_quantity: Mapped[int] = mapped_column(Integer, default=10)
+    scheduled_slots: Mapped[list] = mapped_column(JSONB, default=list)
+    scheduled_send_last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    repeat_block_days: Mapped[int] = mapped_column(Integer, default=30)
+    last_worker_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_scheduler_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class MiningRule(Base, TimestampMixin):
@@ -241,6 +246,7 @@ class MiningRule(Base, TimestampMixin):
     categories: Mapped[list] = mapped_column(JSONB, default=list)
     required_keywords: Mapped[list] = mapped_column(JSONB, default=list)
     blocked_keywords: Mapped[list] = mapped_column(JSONB, default=list)
+    filters: Mapped[dict] = mapped_column(JSONB, default=dict)
     minimum_discount: Mapped[int] = mapped_column(Integer, default=0)
     minimum_rating: Mapped[Decimal | None] = mapped_column(Numeric(3, 2))
     minimum_sales: Mapped[int] = mapped_column(Integer, default=0)
@@ -253,6 +259,18 @@ class MiningRule(Base, TimestampMixin):
     destination_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("telegram_destinations.id")
     )
+
+
+class MarketplaceCategory(Base, TimestampMixin):
+    __tablename__ = "marketplace_categories"
+    __table_args__ = (UniqueConstraint("marketplace", "slug"),)
+    id: Mapped[uuid.UUID] = pk()
+    marketplace: Mapped[str] = mapped_column(String(50), index=True)
+    external_id: Mapped[str | None] = mapped_column(String(100))
+    slug: Mapped[str] = mapped_column(String(120))
+    name: Mapped[str] = mapped_column(String(150))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class ProductCandidate(Base, TimestampMixin):
