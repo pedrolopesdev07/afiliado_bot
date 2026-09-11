@@ -1,0 +1,113 @@
+"use client";
+import Link from "next/link";
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api } from "@/lib/api";
+import { DestinationPicker } from "@/components/destination-picker";
+
+export function OfferRouting({
+  offerIds,
+  disabled = false,
+}: {
+  offerIds: string[];
+  disabled?: boolean;
+}) {
+  const [mode, setMode] = useState("review");
+  const [destinations, setDestinations] = useState<string[]>([]);
+  const [completed, setCompleted] = useState<string[]>([]);
+  const qc = useQueryClient();
+  const groups = useQuery({
+    queryKey: ["destinations"],
+    queryFn: () =>
+      api<{ id: string; name: string; bot_can_post: boolean }[]>(
+        "/telegram-destinations",
+      ),
+  });
+  const pending = offerIds.filter((id) => !completed.includes(id));
+  const route = useMutation({
+    mutationFn: async () => {
+      for (const id of pending) {
+        const candidate = await api<{ id: string }>(
+          `/automation/offers/${id}/review`,
+          { method: "POST" },
+        );
+        if (mode === "direct")
+          await api(`/candidates/${candidate.id}/approve`, {
+            method: "POST",
+            body: JSON.stringify({
+              destination_ids: destinations,
+              send_now: true,
+            }),
+          });
+        setCompleted((ids) => [...ids, id]);
+      }
+    },
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ["candidates"] });
+      qc.invalidateQueries({ queryKey: ["publication-queue"] });
+    },
+  });
+  return (
+    <section className="rounded-xl border border-[var(--line)] p-4 space-y-4">
+      <label className="block">
+        <span className="label">Destino das ofertas</span>
+        <select
+          disabled={route.isPending}
+          value={mode}
+          onChange={(e) => {
+            setMode(e.target.value);
+            route.reset();
+          }}
+        >
+          <option value="review">Enviar para fila de revisão</option>
+          <option value="direct">Postar diretamente nos grupos</option>
+        </select>
+      </label>
+      {mode === "direct" && (
+        <DestinationPicker
+          destinations={groups.data ?? []}
+          selected={destinations}
+          onChange={setDestinations}
+        />
+      )}
+      <p className="muted text-sm">
+        {mode === "review"
+          ? "Confira e edite as ofertas na tela Automação antes de montar a fila de publicação."
+          : "As ofertas selecionadas serão aprovadas e enviadas agora para os grupos escolhidos."}
+      </p>
+      <div className="flex flex-wrap gap-3">
+        <button
+          type="button"
+          className="btn"
+          disabled={
+            disabled ||
+            route.isPending ||
+            !pending.length ||
+            (mode === "direct" && !destinations.length)
+          }
+          onClick={() => route.mutate()}
+        >
+          {route.isPending
+            ? "Processando..."
+            : mode === "review"
+              ? `Enviar ${pending.length} para revisão`
+              : `Postar ${pending.length} nos grupos`}
+        </button>
+        <Link href="/automation" className="btn-secondary">
+          Abrir Automação
+        </Link>
+      </div>
+      {(route.error || groups.error) && (
+        <p className="status-warn" role="alert">
+          {route.error?.message || groups.error?.message}
+        </p>
+      )}
+      {!!completed.length && (
+        <p className="status-ok text-sm" role="status">
+          {completed.length} oferta(s) encaminhada(s). Confira o resultado e
+          possíveis falhas na Automação.
+        </p>
+      )}
+    </section>
+  );
+}

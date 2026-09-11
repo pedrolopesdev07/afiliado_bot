@@ -4,15 +4,17 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from random import Random
 from types import SimpleNamespace
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import decrypt_token
 from app.db.base import (
     AutomationSettings,
     CandidateStatus,
+    LinkImportBatch,
     MarketplaceCategory,
     MiningRule,
     Offer,
@@ -33,8 +35,8 @@ from app.db.base import (
 from app.services.commissions import estimate_commission
 from app.services.copy import CopyGenerator
 from app.services.marketplaces import NormalizedProduct, provider_for
-from app.services.mercado_livre_auth import access_token_for
 from app.services.telegram import TelegramError, TelegramService
+from app.services.publication_planning import PublicationPolicy
 
 copy_generator = CopyGenerator()
 telegram = TelegramService()
@@ -52,6 +54,9 @@ POPULAR_PRODUCT_TERMS = (
 
 def is_accessory(product: NormalizedProduct, search_term: str | None) -> bool:
     if not search_term:
+        return False
+    normalized_search = search_term.casefold()
+    if any(term in normalized_search for term in ACCESSORY_TERMS):
         return False
     title = product.title.casefold()
     return any(term in title for term in ACCESSORY_TERMS)
@@ -144,7 +149,7 @@ async def scan_rule(
     session.add(run)
     await session.commit()
     try:
-        token = await access_token_for(session, rule.user_id) if rule.marketplace == "mercado_livre" else ""
+        provider = provider_for(rule.marketplace)
         scan_number = await session.scalar(
             select(func.count()).select_from(ScanRun).where(ScanRun.rule_id == rule.id)
         )
@@ -163,6 +168,8 @@ async def scan_rule(
             only_main_product=filters.get("only_main_product", False),
         )
         start_page = ((scan_number or 1) - 1) % 10 + 1
+        if effective_rule.search_term and filters.get("sort_by", "relevance") == "relevance":
+            start_page = 1
         page_size = min(max(limit, 1), 50)
         pages = (min(max(limit, 1), 200) + page_size - 1) // page_size
         products: list[NormalizedProduct] = []
@@ -182,8 +189,15 @@ async def scan_rule(
             effective_rule.search_term = keyword
         if automatic_category and automatic_category not in provider_keywords:
             provider_keywords.append(automatic_category)
-        if rule.marketplace == "shopee" and filters.get("prefer_key_sellers"):
-            preferred = await provider_for(rule.marketplace).search_offers(
+        sort_by = filters.get("sort_by", "relevance")
+        shopee_list_type = 2 if sort_by == "featured" else 0
+        shopee_sort_type = 2 if sort_by in {"popular", "sales"} else 1
+        if (
+            rule.marketplace == "shopee"
+            and filters.get("prefer_key_sellers")
+            and sort_by != "relevance"
+        ):
+            preferred = await provider.search_offers(
                 {
                     "required_keywords": provider_keywords,
                     "shop_id": filters.get("shop_id"),
@@ -197,28 +211,27 @@ async def scan_rule(
                     "is_key_seller": True,
                     "limit": min(page_size, 20),
                     "page": 1,
+                    "list_type": shopee_list_type,
+                    "sort_type": shopee_sort_type,
                 },
-                token,
+                "",
             )
             for product in preferred:
                 seen.add(product.external_id)
                 products.append(product)
         for page_offset in range(pages):
-            batch = await provider_for(rule.marketplace).search_offers(
+            batch = await provider.search_offers(
                 {
-                    "categories": (
-                        effective_rule.categories
-                        if rule.marketplace != "mercado_livre"
-                        or all(str(value).upper().startswith("MLB") for value in effective_rule.categories)
-                        else []
-                    ),
+                    "categories": effective_rule.categories,
                     "required_keywords": provider_keywords,
                     "shop_id": filters.get("shop_id"),
                     "product_cat_id": filters.get("product_cat_id"),
                     "limit": page_size,
                     "page": start_page + page_offset,
+                    "list_type": shopee_list_type,
+                    "sort_type": shopee_sort_type if sort_by in {"relevance", "popular", "sales", "featured", "recent"} else 5,
                 },
-                token,
+                "",
             )
             for product in batch:
                 if product.external_id not in seen:
@@ -246,7 +259,11 @@ async def scan_rule(
                 for product in products:
                     product.category_id = str(product_cat_id)
                     product.category_name = category_name_filter
-        sort_by = filters.get("sort_by", "relevance")
+        discount_mode = filters.get("discount_mode", "all")
+        if discount_mode == "with_discount":
+            products = [product for product in products if (product.discount_percentage or 0) > 0]
+        elif discount_mode == "without_discount":
+            products = [product for product in products if (product.discount_percentage or 0) == 0]
         sorters = {
             "sales": lambda item: item.sales_count or 0,
             "commission": estimated_return,
@@ -254,18 +271,26 @@ async def scan_rule(
             "discount": lambda item: item.discount_percentage or 0,
             "price_asc": lambda item: item.price,
         }
-        if sort_by == "relevance":
-            products.sort(key=lambda item: score_product(item, effective_rule)[0], reverse=True)
-        elif sort_by in sorters:
+        # Em relevância, mantenha exatamente a ordem retornada pela Shopee.
+        # Os demais modos continuam sendo ordenações explícitas do usuário.
+        if sort_by == "recent":
+            products.sort(
+                key=lambda item: item.offer_start_at or datetime.min.replace(tzinfo=UTC),
+                reverse=True,
+            )
+        elif sort_by in sorters and sort_by != "sales":
             products.sort(key=sorters[sort_by], reverse=sort_by != "price_asc")
         products = products[:limit]
         automation_settings = (await session.execute(select(AutomationSettings).where(
             AutomationSettings.user_id == rule.user_id))).scalar_one_or_none()
+        delivery_mode = (rule.filters or {}).get("delivery_mode")
+        force_review = force_review or delivery_mode == "review"
         accepted_count = 0
         rejection_reasons: Counter[str] = Counter()
         candidate_ids: list[str] = []
-        for product in products:
+        for marketplace_rank, product in enumerate(products, start=1):
             score, details, accepted = score_product(product, effective_rule)
+            details["marketplace_rank"] = marketplace_rank
             if not accepted or (
                 not force_review
                 and automation_settings
@@ -308,7 +333,7 @@ async def scan_rule(
                 ProductCandidate.user_id == rule.user_id,
                 ProductCandidate.marketplace == product.marketplace,
                 ProductCandidate.external_id == product.external_id,
-            ))).scalar_one_or_none()
+            ).with_for_update())).scalar_one_or_none()
             values = {
                 "source_rule_id": rule.id, "title": product.title,
                 "product_url": product.product_url, "image_url": product.image_url,
@@ -329,13 +354,16 @@ async def scan_rule(
                 "estimated_coupon_commission": commission.coupon_value if commission else None,
             }
             if candidate:
+                if candidate.affiliate_url:
+                    values.pop("affiliate_url", None)
+                    values["message_text"] = candidate.message_text
                 for key, value in values.items():
                     setattr(candidate, key, value)
                 if candidate.status != CandidateStatus.pending_review:
                     if not (
                         automation_settings
                         and automation_settings.operation_mode == OperationMode.automatic
-                        and rule.destination_id
+                        and (rule.destination_ids or rule.destination_id)
                     ):
                         continue
                     active_queue = await session.scalar(
@@ -349,7 +377,9 @@ async def scan_rule(
                         .join(PublicationQueue, PublicationQueue.offer_id == Publication.offer_id)
                         .where(
                             PublicationQueue.candidate_id == candidate.id,
-                            Publication.destination_id == rule.destination_id,
+                            Publication.destination_id.in_(
+                                rule.destination_ids or [rule.destination_id]
+                            ),
                             Publication.status == PublicationStatus.sent,
                             Publication.sent_at >= datetime.now(UTC) - timedelta(
                                 days=automation_settings.repeat_block_days
@@ -372,15 +402,16 @@ async def scan_rule(
             accepted_count += 1
             if (
                 not force_review
-                and automation_settings
-                and automation_settings.operation_mode == OperationMode.automatic
+                and (delivery_mode == "direct" or (
+                    delivery_mode is None and automation_settings
+                    and automation_settings.operation_mode == OperationMode.automatic
+                ))
                 and candidate.status == CandidateStatus.pending_review
                 and candidate.affiliate_url
-                and rule.bot_id
-                and rule.destination_id
+                and (rule.destination_ids or rule.destination_id)
             ):
                 await session.flush()
-                await promote_candidate(session, candidate, require_automatic=True)
+                await promote_candidate(session, candidate, require_automatic=delivery_mode != "direct")
                 if candidate.status == CandidateStatus.queued:
                     session.add(SystemEvent(
                         user_id=rule.user_id,
@@ -390,7 +421,7 @@ async def scan_rule(
                             "candidate_id": str(candidate.id),
                             "external_id": candidate.external_id,
                             "marketplace": candidate.marketplace,
-                            "destination_id": str(rule.destination_id),
+                            "destination_ids": rule.destination_ids or [str(rule.destination_id)],
                             "score": score,
                         },
                     ))
@@ -454,18 +485,26 @@ async def scan_due_rules(session: AsyncSession) -> int:
             await session.commit()
     rules = (await session.scalars(
         select(MiningRule).join(AutomationSettings, AutomationSettings.user_id == MiningRule.user_id)
-        .where(MiningRule.enabled.is_(True), AutomationSettings.enabled.is_(True),
+        .where(MiningRule.marketplace == "shopee", MiningRule.enabled.is_(True),
                (MiningRule.next_run_at.is_(None)) | (MiningRule.next_run_at <= now))
     )).all()
     for rule in rules:
-        await scan_rule(session, rule)
+        settings = next((row for row in heartbeat_settings if row.user_id == rule.user_id), None)
+        if not (rule.filters or {}).get("mining_enabled", bool(settings and settings.enabled)):
+            continue
+        run = await scan_rule(session, rule)
+        if (rule.filters or {}).get("delivery_mode") == "direct":
+            for identity in getattr(run, "candidate_ids", []):
+                await process_publication_queue(session, user_id=rule.user_id,
+                                                candidate_id=UUID(str(identity)), force=True)
     await process_publication_queue(session)
     return len(rules)
 
 
 async def enqueue_approved_candidate(
-    session: AsyncSession, candidate: ProductCandidate, offer: Offer, *, require_automatic: bool = True
-) -> PublicationQueue | None:
+    session: AsyncSession, candidate: ProductCandidate, offer: Offer, *,
+    require_automatic: bool = True, destination_ids: list | None = None,
+) -> list[PublicationQueue]:
     settings = (await session.execute(select(AutomationSettings).where(
         AutomationSettings.user_id == candidate.user_id))).scalar_one_or_none()
     rule = await session.get(MiningRule, candidate.source_rule_id) if candidate.source_rule_id else None
@@ -474,54 +513,58 @@ async def enqueue_approved_candidate(
         or not settings.enabled
         or settings.operation_mode != OperationMode.automatic
     ):
-        return None
-    bot_id = rule.bot_id if rule else None
-    destination_id = rule.destination_id if rule else None
-    if not require_automatic:
-        destination = (await session.scalars(select(TelegramDestination).where(
+        return []
+    selected_ids = destination_ids
+    if selected_ids is None and rule:
+        selected_ids = list(rule.destination_ids or [])
+        if not selected_ids and rule.destination_id:
+            selected_ids = [rule.destination_id]
+    if not selected_ids:
+        return []
+    selected_ids = [UUID(str(identity)) for identity in selected_ids]
+    destinations = (await session.scalars(select(TelegramDestination).where(
             TelegramDestination.user_id == candidate.user_id,
             TelegramDestination.active.is_(True),
             TelegramDestination.bot_can_post.is_(True),
-        ).order_by(TelegramDestination.created_at))).first()
-        bot_id = destination.bot_id if destination else None
-        destination_id = destination.id if destination else None
-    if not candidate.affiliate_url or not bot_id or not destination_id:
-        return None
-    key = hashlib.sha256(
-        f"{candidate.user_id}:{destination_id}:{candidate.marketplace}:"
-        f"{candidate.external_id}:{datetime.now(UTC).isoformat()}".encode()
-    ).hexdigest()
-    existing = (await session.execute(
-        select(PublicationQueue)
-        .join(ProductCandidate, ProductCandidate.id == PublicationQueue.candidate_id)
-        .where(
-            PublicationQueue.user_id == candidate.user_id,
-            PublicationQueue.destination_id == destination_id,
-            ProductCandidate.marketplace == candidate.marketplace,
-            ProductCandidate.external_id == candidate.external_id,
-        )
-        .order_by(PublicationQueue.created_at.desc())
-        .limit(1)
-    )).scalar_one_or_none()
+            TelegramDestination.id.in_(selected_ids),
+        ))).all()
+    if not candidate.affiliate_url or not destinations:
+        return []
     settings = (await session.execute(select(AutomationSettings).where(
         AutomationSettings.user_id == candidate.user_id
     ))).scalar_one_or_none()
     cutoff = datetime.now(UTC) - timedelta(days=settings.repeat_block_days if settings else 30)
-    if existing and (existing.status in (QueueStatus.pending, QueueStatus.processing)
-                     or existing.created_at >= cutoff):
-        candidate.status = (
-            CandidateStatus.published
-            if existing.status == QueueStatus.completed else CandidateStatus.queued
+    queues = []
+    for destination in destinations:
+        existing = (await session.execute(
+            select(PublicationQueue)
+            .join(ProductCandidate, ProductCandidate.id == PublicationQueue.candidate_id)
+            .where(
+                PublicationQueue.user_id == candidate.user_id,
+                PublicationQueue.destination_id == destination.id,
+                ProductCandidate.marketplace == candidate.marketplace,
+                ProductCandidate.external_id == candidate.external_id,
+            )
+            .order_by(PublicationQueue.created_at.desc()).limit(1)
+        )).scalar_one_or_none()
+        if existing and (existing.status in (QueueStatus.pending, QueueStatus.processing)
+                         or existing.created_at >= cutoff):
+            queues.append(existing)
+            continue
+        key = hashlib.sha256(
+            f"{candidate.user_id}:{destination.id}:{candidate.marketplace}:"
+            f"{candidate.external_id}:{datetime.now(UTC).isoformat()}".encode()
+        ).hexdigest()
+        queue = PublicationQueue(
+            user_id=candidate.user_id, candidate_id=candidate.id, offer_id=offer.id,
+            bot_id=destination.bot_id, destination_id=destination.id,
+            idempotency_key=key, available_at=datetime.now(UTC), status=QueueStatus.pending,
         )
-        return existing
-    queue = PublicationQueue(
-        user_id=candidate.user_id, candidate_id=candidate.id, offer_id=offer.id,
-        bot_id=bot_id, destination_id=destination_id,
-        idempotency_key=key, available_at=datetime.now(UTC), status=QueueStatus.pending,
-    )
-    candidate.status = CandidateStatus.queued
-    session.add(queue)
-    return queue
+        session.add(queue)
+        queues.append(queue)
+    if queues:
+        candidate.status = CandidateStatus.queued
+    return queues
 
 
 async def promote_candidate(
@@ -531,6 +574,7 @@ async def promote_candidate(
     message_text: str | None = None,
     affiliate_url: str | None = None,
     require_automatic: bool = False,
+    destination_ids: list | None = None,
 ) -> Offer:
     """Create/update the product, snapshot an offer and enqueue it idempotently."""
     link = affiliate_url or candidate.affiliate_url
@@ -557,6 +601,7 @@ async def promote_candidate(
         product.category = candidate.category_name
 
     offer = Offer(
+        user_id=candidate.user_id,
         product_id=product.id, affiliate_url=link,
         price_snapshot=candidate.current_price,
         original_price_snapshot=candidate.original_price,
@@ -582,7 +627,8 @@ async def promote_candidate(
     session.add(offer)
     await session.flush()
     await enqueue_approved_candidate(
-        session, candidate, offer, require_automatic=require_automatic
+        session, candidate, offer, require_automatic=require_automatic,
+        destination_ids=destination_ids,
     )
     return offer
 
@@ -593,6 +639,8 @@ async def process_publication_queue(
     candidate_id=None,
     user_id=None,
     source_rule_id=None,
+    link_batch_id=None,
+    queue_ids=None,
     force: bool = False,
     limit: int = 20,
 ) -> int:
@@ -601,6 +649,26 @@ async def process_publication_queue(
         PublicationQueue.status == QueueStatus.pending,
         PublicationQueue.available_at <= now,
     )
+    if link_batch_id is not None:
+        query = query.where(PublicationQueue.link_batch_id == link_batch_id)
+    elif force or source_rule_id is not None:
+        # Scheduled mining runs must never release a paused affiliate batch.
+        query = query.where(PublicationQueue.link_batch_id.is_(None))
+    else:
+        query = query.where(
+            and_(
+                PublicationQueue.link_batch_id.is_(None),
+                PublicationQueue.user_id.in_(select(AutomationSettings.user_id).where(
+                    AutomationSettings.enabled.is_(True),
+                    AutomationSettings.scheduled_send_enabled.is_(False),
+                )),
+            )
+            | PublicationQueue.link_batch_id.in_(
+                select(LinkImportBatch.id).where(LinkImportBatch.enabled.is_(True))
+            )
+        )
+    if queue_ids is not None:
+        query = query.where(PublicationQueue.id.in_(queue_ids))
     if candidate_id is not None:
         query = query.where(PublicationQueue.candidate_id == candidate_id)
     if user_id is not None:
@@ -609,20 +677,54 @@ async def process_publication_queue(
         query = query.join(
             ProductCandidate, ProductCandidate.id == PublicationQueue.candidate_id
         ).where(ProductCandidate.source_rule_id == source_rule_id)
+    preference = case((Product.marketplace == AutomationSettings.publication_policy["preferred_marketplace"].as_string(), 1), else_=0)
+    query = query.join(Offer, Offer.id == PublicationQueue.offer_id).join(Product, Product.id == Offer.product_id).outerjoin(
+        AutomationSettings, AutomationSettings.user_id == PublicationQueue.user_id)
     items = (await session.scalars(
-        query.order_by(PublicationQueue.priority.desc(), PublicationQueue.created_at)
-        .limit(min(max(limit, 1), 50))
-        .with_for_update(skip_locked=True)
+        query.order_by(PublicationQueue.priority.desc(), preference.desc(), PublicationQueue.available_at, PublicationQueue.created_at)
+        .limit(1000)
     )).all()
     sent = 0
-    for item in items:
-        settings = (await session.execute(select(AutomationSettings).where(
-            AutomationSettings.user_id == item.user_id))).scalar_one_or_none()
+    for initial in items:
+        if sent >= min(max(limit, 1), 50):
+            break
+        # Earlier iterations commit; reacquire each row before sending it.
+        item = await session.scalar(select(PublicationQueue).where(
+            PublicationQueue.id == initial.id,
+            PublicationQueue.status == QueueStatus.pending,
+            PublicationQueue.available_at <= datetime.now(UTC),
+        ).with_for_update(skip_locked=True).execution_options(populate_existing=True))
+        if item is None:
+            continue
+        # Serialize rate-limit checks for the same bot across concurrent workers.
+        if session.get_bind().dialect.name == "postgresql":
+            bot_lock = int.from_bytes(hashlib.sha256(f"queue-bot:{item.bot_id}".encode()).digest()[:8], "big", signed=True)
+            await session.execute(text("select pg_advisory_xact_lock(:key)"), {"key": bot_lock})
+        now = datetime.now(UTC)
+        if item.link_batch_id:
+            settings = await session.scalar(select(LinkImportBatch).where(
+                LinkImportBatch.id == item.link_batch_id,
+                LinkImportBatch.user_id == item.user_id,
+            ).execution_options(populate_existing=True))
+        else:
+            settings = (await session.execute(select(AutomationSettings).where(
+                AutomationSettings.user_id == item.user_id))).scalar_one_or_none()
         local_now = datetime.now(ZoneInfo("America/Sao_Paulo"))
         local_minute = local_now.hour * 60 + local_now.minute
+        global_settings = settings if not item.link_batch_id else await session.scalar(select(AutomationSettings).where(
+            AutomationSettings.user_id == item.user_id))
+        policy = PublicationPolicy.model_validate(global_settings.publication_policy or {}) if global_settings else PublicationPolicy()
+        expires = item.expires_at.replace(tzinfo=UTC) if item.expires_at and item.expires_at.tzinfo is None else item.expires_at
+        created = item.created_at.replace(tzinfo=UTC) if item.created_at.tzinfo is None else item.created_at
+        if (expires and expires <= now) or (not force and policy.max_queue_age_hours and now >= created + timedelta(hours=policy.max_queue_age_hours)):
+            item.status, item.last_error = QueueStatus.cancelled, "Prazo de permanência na fila encerrado. Revise a oferta antes de reenviar."
+            await session.commit()
+            continue
         allowed = force or bool(
-            settings and settings.enabled and not settings.scheduled_send_enabled
+            settings and settings.enabled and not getattr(settings, "scheduled_send_enabled", False)
         )
+        if not force and local_now.weekday() not in policy.allowed_weekdays:
+            allowed = False
         if not force and allowed and not settings.run_all_day:
             if settings.allowed_start_minute <= settings.allowed_end_minute:
                 allowed = settings.allowed_start_minute <= local_minute < settings.allowed_end_minute
@@ -630,6 +732,7 @@ async def process_publication_queue(
                 allowed = (local_minute >= settings.allowed_start_minute
                            or local_minute < settings.allowed_end_minute)
         if not allowed:
+            await session.commit()
             continue
         if not force:
             last_sent = await session.scalar(
@@ -643,19 +746,31 @@ async def process_publication_queue(
                 .limit(1)
             )
             if last_sent:
+                if last_sent.tzinfo is None:
+                    last_sent = last_sent.replace(tzinfo=UTC)
                 minimum = settings.minimum_interval_minutes
                 maximum = max(minimum, settings.maximum_interval_minutes)
                 interval = Random(
                     f"{item.destination_id}:{last_sent.isoformat()}"
                 ).randint(minimum, maximum)
                 if now < last_sent + timedelta(minutes=interval):
+                    await session.commit()
                     continue
         since = now - timedelta(hours=1)
         hourly = await session.scalar(select(func.count(Publication.id)).where(
             Publication.bot_id == item.bot_id, Publication.status == PublicationStatus.sent,
             Publication.sent_at >= since))
         if not force and (hourly or 0) >= settings.hourly_limit:
+            await session.commit()
             continue
+        if not force and policy.daily_limit:
+            day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+            daily = await session.scalar(select(func.count(Publication.id)).where(
+                Publication.bot_id == item.bot_id, Publication.status == PublicationStatus.sent,
+                Publication.sent_at >= day_start))
+            if (daily or 0) >= policy.daily_limit:
+                await session.commit()
+                continue
         bot, dest, offer = await session.get(TelegramBot, item.bot_id), await session.get(
             TelegramDestination, item.destination_id), await session.get(Offer, item.offer_id)
         if not bot or not dest or not offer or not bot.active or not dest.active or not dest.bot_can_post:
@@ -688,6 +803,7 @@ async def process_publication_queue(
         ) if product else 0
         if already_sent:
             item.status = QueueStatus.completed
+            item.last_error = "Produto já publicado neste destino durante o período de bloqueio; envio não repetido."
             candidate = await session.get(ProductCandidate, item.candidate_id) if item.candidate_id else None
             if candidate:
                 candidate.status = CandidateStatus.published
@@ -705,6 +821,7 @@ async def process_publication_queue(
             )
             publication.status, publication.sent_at = PublicationStatus.sent, datetime.now(UTC)
             item.status = QueueStatus.completed
+            item.last_error = None
             candidate = await session.get(ProductCandidate, item.candidate_id) if item.candidate_id else None
             if candidate:
                 candidate.status = CandidateStatus.published

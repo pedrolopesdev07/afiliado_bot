@@ -10,6 +10,9 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import current_user
 from app.api.v1.automation import router as automation_router
+from app.api.v1.link_imports import router as link_imports_router
+from app.api.v1.mercado_livre import router as mercado_livre_router
+from app.api.v1.offer_workflow import router as offer_workflow_router
 from app.core.config import get_settings
 from app.core.security import create_access_token, decrypt_token, encrypt_token, verify_password
 from app.db.base import (
@@ -49,6 +52,9 @@ telegram = TelegramService()
 copy_generator = CopyGenerator()
 product_importer = ProductImporter()
 router.include_router(automation_router)
+router.include_router(mercado_livre_router)
+router.include_router(link_imports_router)
+router.include_router(offer_workflow_router)
 
 
 @router.post("/auth/login", response_model=UserOut)
@@ -80,7 +86,7 @@ async def me(user: User = Depends(current_user)):
 
 
 @router.post("/bots/test")
-async def test_bot(data: BotTestIn, _: User = Depends(current_user)):
+async def test_bot(data: BotTestIn, user: User = Depends(current_user)):
     return await telegram.validate_bot_token(data.token)
 
 
@@ -227,24 +233,26 @@ async def delete_destination(
 
 
 @router.get("/offers", response_model=list[OfferOut])
-async def offers(_: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
+async def offers(user: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
     return (
         await session.scalars(
-            select(Offer).options(selectinload(Offer.product)).order_by(Offer.created_at.desc())
+            select(Offer).where(Offer.user_id == user.id).options(selectinload(Offer.product)).order_by(Offer.created_at.desc())
         )
     ).all()
 
 
 @router.get("/logs", response_model=list[OfferLogOut])
-async def offer_logs(_: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
+async def offer_logs(user: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
     offers_list = (
         await session.scalars(
-            select(Offer).options(selectinload(Offer.product)).order_by(Offer.created_at.desc())
+            select(Offer).where(Offer.user_id == user.id).options(selectinload(Offer.product)).order_by(Offer.created_at.desc())
         )
     ).all()
     sent_publications = (
         await session.scalars(
             select(Publication)
+            .join(Offer, Offer.id == Publication.offer_id)
+            .where(Offer.user_id == user.id)
             .where(Publication.status == PublicationStatus.sent)
             .order_by(Publication.sent_at.desc(), Publication.created_at.desc())
         )
@@ -293,13 +301,14 @@ async def offer_logs(_: User = Depends(current_user), session: AsyncSession = De
 
 @router.post("/offers", response_model=OfferOut, status_code=201)
 async def create_offer(
-    data: OfferCreate, _: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+    data: OfferCreate, user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
 ):
     p = Product(**data.product.model_dump(), product_metadata={})
     session.add(p)
     await session.flush()
     text = copy_generator.generate(p, data.affiliate_url, data.coupon)
     offer = Offer(
+        user_id=user.id,
         product_id=p.id,
         affiliate_url=data.affiliate_url,
         price_snapshot=p.price,
@@ -313,7 +322,7 @@ async def create_offer(
     await session.commit()
     return (
         await session.execute(
-            select(Offer).options(selectinload(Offer.product)).where(Offer.id == offer.id)
+            select(Offer).where(Offer.user_id == user.id).options(selectinload(Offer.product)).where(Offer.id == offer.id)
         )
     ).scalar_one()
 
@@ -321,7 +330,7 @@ async def create_offer(
 @router.post("/offers/import", response_model=OfferOut, status_code=201)
 async def import_offer(
     data: OfferImportIn,
-    _: User = Depends(current_user),
+    user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ):
     try:
@@ -346,6 +355,7 @@ async def import_offer(
         await session.flush()
     text = copy_generator.generate(product, data.affiliate_url, data.coupon)
     offer = Offer(
+        user_id=user.id,
         product_id=product.id,
         affiliate_url=data.affiliate_url,
         price_snapshot=product.price,
@@ -359,7 +369,7 @@ async def import_offer(
     await session.commit()
     return (
         await session.execute(
-            select(Offer).options(selectinload(Offer.product)).where(Offer.id == offer.id)
+            select(Offer).where(Offer.user_id == user.id).options(selectinload(Offer.product)).where(Offer.id == offer.id)
         )
     ).scalar_one()
 
@@ -368,12 +378,12 @@ async def import_offer(
 async def update_offer(
     offer_id: UUID,
     data: OfferUpdate,
-    _: User = Depends(current_user),
+    user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ):
     offer = (
         await session.execute(
-            select(Offer).options(selectinload(Offer.product)).where(Offer.id == offer_id)
+            select(Offer).where(Offer.user_id == user.id).options(selectinload(Offer.product)).where(Offer.id == offer_id)
         )
     ).scalar_one_or_none()
     if not offer:
@@ -385,11 +395,11 @@ async def update_offer(
 
 @router.post("/offers/{offer_id}/generate-copy", response_model=OfferOut)
 async def regenerate(
-    offer_id: UUID, _: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+    offer_id: UUID, user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
 ):
     offer = (
         await session.execute(
-            select(Offer).options(selectinload(Offer.product)).where(Offer.id == offer_id)
+            select(Offer).where(Offer.user_id == user.id).options(selectinload(Offer.product)).where(Offer.id == offer_id)
         )
     ).scalar_one_or_none()
     if not offer:
@@ -402,10 +412,10 @@ async def regenerate(
 
 @router.get("/publications", response_model=list[PublicationOut])
 async def publications(
-    _: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+    user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
 ):
     return (
-        await session.scalars(select(Publication).order_by(Publication.created_at.desc()))
+        await session.scalars(select(Publication).join(Offer).where(Offer.user_id == user.id).order_by(Publication.created_at.desc()))
     ).all()
 
 
@@ -417,7 +427,7 @@ async def send_publication(
 ):
     offer = (
         await session.execute(
-            select(Offer).options(selectinload(Offer.product)).where(Offer.id == data.offer_id)
+            select(Offer).where(Offer.user_id == user.id).options(selectinload(Offer.product)).where(Offer.id == data.offer_id)
         )
     ).scalar_one_or_none()
     bot = await session.get(TelegramBot, data.bot_id)

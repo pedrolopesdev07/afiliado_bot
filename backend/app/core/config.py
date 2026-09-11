@@ -15,9 +15,6 @@ class Settings(BaseSettings):
     access_token_minutes: int = 30
     recent_phrase_window: int = 20
     redis_url: str = "redis://redis:6379/0"
-    mercado_livre_client_id: str = ""
-    mercado_livre_client_secret: str = ""
-    mercado_livre_redirect_uri: str = "http://localhost:8000/api/v1/marketplaces/mercado-livre/callback"
     shopee_app_id: str = ""
     shopee_secret: str = ""
     shopee_api_url: str = "https://open-api.affiliate.shopee.com.br/graphql"

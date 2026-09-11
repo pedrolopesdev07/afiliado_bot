@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "OfertaBot — Captura Mercado Livre",
+  "version": "1.0.0",
+  "description": "Selecione produtos da página aberta e envie um lote de até 30 links ao OfertaBot.",
+  "permissions": ["activeTab", "scripting", "storage", "clipboardWrite"],
+  "action": { "default_popup": "popup.html", "default_title": "Capturar produtos no OfertaBot" }
+}

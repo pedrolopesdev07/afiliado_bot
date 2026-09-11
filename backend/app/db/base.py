@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     DateTime,
     Enum,
     ForeignKey,
@@ -160,6 +161,7 @@ class Product(Base, TimestampMixin):
 class Offer(Base, TimestampMixin):
     __tablename__ = "offers"
     id: Mapped[uuid.UUID] = pk()
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), index=True)
     product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"))
     affiliate_url: Mapped[str | None] = mapped_column(Text)
     price_snapshot: Mapped[Decimal] = mapped_column(Numeric(12, 2))
@@ -212,6 +214,7 @@ class AutomationSettings(Base, TimestampMixin):
     __tablename__ = "automation_settings"
     id: Mapped[uuid.UUID] = pk()
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), unique=True)
+    publication_policy: Mapped[dict] = mapped_column(JSONB, default=dict)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     operation_mode: Mapped[OperationMode] = mapped_column(
         Enum(OperationMode), default=OperationMode.manual
@@ -259,6 +262,7 @@ class MiningRule(Base, TimestampMixin):
     destination_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("telegram_destinations.id")
     )
+    destination_ids: Mapped[list] = mapped_column(JSONB, default=list)
 
 
 class MarketplaceCategory(Base, TimestampMixin):
@@ -277,6 +281,7 @@ class ProductCandidate(Base, TimestampMixin):
     __tablename__ = "product_candidates"
     __table_args__ = (UniqueConstraint("user_id", "marketplace", "external_id"),)
     id: Mapped[uuid.UUID] = pk()
+    discovery_metadata: Mapped[dict] = mapped_column(JSONB, default=dict)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
     marketplace: Mapped[str] = mapped_column(String(50))
     external_id: Mapped[str] = mapped_column(String(150))
@@ -355,6 +360,8 @@ class PublicationQueue(Base, TimestampMixin):
     priority: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[QueueStatus] = mapped_column(Enum(QueueStatus), default=QueueStatus.pending)
     available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    scheduled_for: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     maximum_attempts: Mapped[int] = mapped_column(Integer, default=3)
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -362,16 +369,33 @@ class PublicationQueue(Base, TimestampMixin):
     user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
     candidate_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("product_candidates.id"))
     idempotency_key: Mapped[str | None] = mapped_column(String(255), unique=True)
+    link_batch_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("link_import_batches.id"))
 
 
-class MercadoLivreCredential(Base, TimestampMixin):
-    __tablename__ = "mercado_livre_credentials"
+class LinkImportBatch(Base, TimestampMixin):
+    __tablename__ = "link_import_batches"
     id: Mapped[uuid.UUID] = pk()
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), unique=True)
-    external_user_id: Mapped[str] = mapped_column(String(40))
-    access_token_encrypted: Mapped[str] = mapped_column(Text)
-    refresh_token_encrypted: Mapped[str] = mapped_column(Text)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    name: Mapped[str] = mapped_column(String(150))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    minimum_interval_minutes: Mapped[int] = mapped_column(Integer, default=15)
+    maximum_interval_minutes: Mapped[int] = mapped_column(Integer, default=15)
+    hourly_limit: Mapped[int] = mapped_column(Integer, default=4)
+    run_all_day: Mapped[bool] = mapped_column(Boolean, default=True)
+    allowed_start_minute: Mapped[int] = mapped_column(Integer, default=480)
+    allowed_end_minute: Mapped[int] = mapped_column(Integer, default=1320)
+    repeat_block_days: Mapped[int] = mapped_column(Integer, default=30)
+
+
+class LinkImportItem(Base, TimestampMixin):
+    __tablename__ = "link_import_items"
+    __table_args__ = (UniqueConstraint("batch_id", "url"),)
+    id: Mapped[uuid.UUID] = pk()
+    batch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("link_import_batches.id"), index=True)
+    url: Mapped[str] = mapped_column(String(2048))
+    sequence: Mapped[int] = mapped_column(Integer)
+    offer_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("offers.id"))
+    error: Mapped[str | None] = mapped_column(Text)
 
 
 class ScanRun(Base):
@@ -396,3 +420,57 @@ class SystemEvent(Base):
     message: Mapped[str] = mapped_column(Text)
     details: Mapped[dict] = mapped_column(JSONB, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AffiliateSelection(Base, TimestampMixin):
+    __tablename__ = "affiliate_selections"
+    id: Mapped[uuid.UUID] = pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    name: Mapped[str] = mapped_column(String(150), default="Seleção Mercado Livre")
+    status: Mapped[str] = mapped_column(String(30), default="draft")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class MercadoLivreCapture(Base, TimestampMixin):
+    __tablename__ = "mercado_livre_captures"
+    __table_args__ = (UniqueConstraint("user_id", "capture_key"),)
+    id: Mapped[uuid.UUID] = pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    capture_key: Mapped[uuid.UUID] = mapped_column()
+    input_digest: Mapped[str] = mapped_column(String(64))
+    name: Mapped[str] = mapped_column(String(150))
+    source_url: Mapped[str] = mapped_column(Text)
+    items: Mapped[list] = mapped_column(JSONB)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    selection_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("affiliate_selections.id"))
+
+
+class AffiliateBatch(Base, TimestampMixin):
+    __tablename__ = "affiliate_batches"
+    __table_args__ = (UniqueConstraint("selection_id", "number"), CheckConstraint("number > 0"))
+    id: Mapped[uuid.UUID] = pk()
+    selection_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("affiliate_selections.id"))
+    number: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(30), default="ready_to_copy")
+    input_digest: Mapped[str | None] = mapped_column(String(64))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AffiliateSelectionItem(Base):
+    __tablename__ = "affiliate_selection_items"
+    __table_args__ = (
+        UniqueConstraint("selection_id", "candidate_id"),
+        UniqueConstraint("selection_id", "sequence"),
+        UniqueConstraint("batch_id", "batch_position"),
+        CheckConstraint("sequence > 0"),
+        CheckConstraint("(batch_id IS NULL AND batch_position IS NULL) OR (batch_id IS NOT NULL AND batch_position > 0)"),
+    )
+    id: Mapped[uuid.UUID] = pk()
+    selection_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("affiliate_selections.id"))
+    candidate_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("product_candidates.id"))
+    sequence: Mapped[int] = mapped_column(Integer)
+    batch_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("affiliate_batches.id"))
+    batch_position: Mapped[int | None] = mapped_column(Integer)
+    snapshot: Mapped[dict] = mapped_column(JSONB, default=dict)
+    affiliate_url: Mapped[str | None] = mapped_column(Text)
+    offer_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("offers.id"), unique=True)

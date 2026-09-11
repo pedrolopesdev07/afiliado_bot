@@ -28,18 +28,14 @@ Ofertas são cadastradas manualmente. Mercado Livre e Shopee têm contratos de p
 
 Veja [arquitetura](docs/ARCHITECTURE.md) e [roadmap](docs/ROADMAP.md).
 
-## Scanner oficial do Mercado Livre
+## Mercado Livre pela extensão
 
-Crie uma aplicação de somente leitura no DevCenter do Mercado Livre e configure
-`MERCADO_LIVRE_CLIENT_ID`, `MERCADO_LIVRE_CLIENT_SECRET` e
-`MERCADO_LIVRE_REDIRECT_URI`. A URI deve ser exatamente igual à cadastrada no
-DevCenter. Depois, conecte a conta pela tela **Automação** e crie uma fonte por
-categoria ou palavras-chave.
+Capture produtos com a extensão, revise os lotes e insira os links gerados no
+portal de afiliados do Mercado Livre. Não é necessário configurar uma aplicação
+ou conectar a conta ao painel. Veja o [guia da extensão](docs/MERCADO_LIVRE_EXTENSION.md).
 
-As buscas usam OAuth e a API oficial; access e refresh tokens ficam criptografados.
-O sistema não automatiza login nem faz scraping da área privada de afiliados. Como
-a API pública de produtos não gera o tracking de afiliado, cole o link afiliado na
-revisão. Sem esse link, a oferta nunca entra na fila automática.
+Já tem os links de afiliado? Use **Links em lote** para gerar mensagens, revisar
+e publicar imediatamente ou por uma fila automática. Veja o [guia de links em lote](docs/LINKS_EM_LOTE.md).
 
 ## Scanner oficial da Shopee
 

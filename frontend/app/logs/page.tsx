@@ -354,10 +354,10 @@ export default function Logs() {
       {!logs.isPending &&
         !logs.error &&
         (filtered.length ? (
-          <div className="overflow-hidden rounded-[1.15rem] border border-violet-400/20 bg-[#100a1d]/80 shadow-2xl">
+          <div className="logs-table overflow-hidden rounded-[1.15rem] border">
             <div className="overflow-x-auto">
               <table className="w-full min-w-[1050px] text-left text-sm">
-                <thead className="border-b border-violet-400/15 bg-violet-500/10 text-xs uppercase tracking-wider text-violet-200">
+                <thead className="logs-table-head border-b text-xs uppercase tracking-wider">
                   <tr>
                     <th className="p-4">Oferta</th>
                     <th className="p-4">ID</th>
@@ -368,10 +368,10 @@ export default function Logs() {
                     <th className="p-4 text-right">Possível retorno</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-violet-400/10">
+                <tbody className="logs-table-body divide-y">
                   {paginated.map((item) => (
                     <tr
-                      className="transition-colors hover:bg-violet-500/5"
+                      className="logs-table-row transition-colors"
                       key={item.id}
                     >
                       <td className="max-w-[280px] p-4 font-semibold">
@@ -395,10 +395,10 @@ export default function Logs() {
                             : "Não publicado"}
                         </span>
                       </td>
-                      <td className="p-4 whitespace-nowrap text-zinc-300">
+                      <td className="logs-table-date p-4 whitespace-nowrap">
                         {dateTime.format(new Date(item.mined_at))}
                       </td>
-                      <td className="p-4 whitespace-nowrap text-zinc-300">
+                      <td className="logs-table-date p-4 whitespace-nowrap">
                         {item.posted_at
                           ? dateTime.format(new Date(item.posted_at))
                           : "—"}
@@ -415,7 +415,7 @@ export default function Logs() {
             </div>
             {totalPages > 1 && (
               <nav
-                className="flex flex-wrap items-center justify-center gap-2 border-t border-violet-400/15 p-4"
+                className="logs-pagination flex flex-wrap items-center justify-center gap-2 border-t p-4"
                 aria-label="Paginação dos logs"
               >
                 <button

@@ -52,7 +52,7 @@ export function PurpleSelect({value, defaultValue = "", options, onChange, ariaL
     {name && <select className="sr-only" name={name} value={currentValue} required={required} onChange={() => undefined} tabIndex={-1} aria-hidden="true">{options.map(option => <option value={option.value} key={option.value}>{option.label}</option>)}</select>}
     <button
       type="button"
-      className="flex w-full items-center justify-between border border-violet-400/25 bg-[#100a1d]/80 px-4 py-3 text-left font-normal text-violet-50 outline-none hover:border-violet-300 focus:border-violet-300 focus:ring-4 focus:ring-violet-400/10"
+      className="select-control flex w-full items-center justify-between border px-4 py-3 text-left font-normal outline-none hover:border-violet-300 focus:border-violet-300 focus:ring-4 focus:ring-violet-400/10"
       aria-label={ariaLabel}
       aria-haspopup="listbox"
       aria-expanded={open}
@@ -62,14 +62,14 @@ export function PurpleSelect({value, defaultValue = "", options, onChange, ariaL
     >
       {selected.label}<ChevronDown className={`transition-transform ${open ? "rotate-180" : ""}`} size={17}/>
     </button>
-    {open && <div className="absolute z-[110] mt-1 max-h-80 w-full overflow-y-auto rounded-xl border border-violet-300/30 bg-[#211238] p-1 shadow-2xl shadow-black/50" role="listbox">
+    {open && <div className="select-menu absolute z-[110] mt-1 max-h-80 w-full overflow-y-auto rounded-xl border p-1" role="listbox">
       {options.map(option => {
         const active = option.value === currentValue;
         return <button
           type="button"
           role="option"
           aria-selected={active}
-          className={`flex w-full items-center justify-between rounded-lg px-4 py-2.5 text-left font-normal text-white ${active ? "bg-violet-600" : "bg-[#211238] hover:bg-violet-500"}`}
+          className={`select-option flex w-full items-center justify-between rounded-lg px-4 py-2.5 text-left font-normal ${active ? "select-option-active" : ""}`}
           key={option.value}
           onClick={() => {if (value === undefined) setInternalValue(option.value);onChange?.(option.value);setOpen(false)}}
         >

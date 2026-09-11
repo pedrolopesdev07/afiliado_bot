@@ -1,9 +1,9 @@
-import asyncio
 import hashlib
 import json
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import httpx
@@ -37,6 +37,7 @@ class NormalizedProduct:
     shop_name: str | None = None
     category_ids: list[str] = field(default_factory=list)
     is_key_seller: bool = False
+    offer_start_at: datetime | None = None
 
 
 class MarketplaceProvider(ABC):
@@ -44,90 +45,13 @@ class MarketplaceProvider(ABC):
     async def search_offers(self, filters: dict, access_token: str) -> list[NormalizedProduct]: ...
 
 
-class MercadoLivreProvider(MarketplaceProvider):
-    """Read-only client for the documented Mercado Livre API."""
-
-    api_url = "https://api.mercadolibre.com"
-
-    async def search_offers(self, filters: dict, access_token: str) -> list[NormalizedProduct]:
-        page = max(int(filters.get("page", 1)), 1)
-        page_limit = min(int(filters.get("limit", 50)), 50)
-        params: dict[str, str | int] = {"limit": page_limit, "offset": (page - 1) * page_limit}
-        categories = filters.get("categories") or []
-        keywords = filters.get("required_keywords") or []
-        if categories:
-            params["category"] = categories[0]
-        if keywords:
-            params["q"] = " ".join(keywords)
-        headers = {"Authorization": f"Bearer {access_token}"}
-        try:
-            async with httpx.AsyncClient(timeout=20) as client:
-                response = await client.get(
-                    f"{self.api_url}/sites/MLB/search", params=params, headers=headers
-                )
-                response.raise_for_status()
-                payload = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            raise MarketplaceError("Falha ao consultar a API oficial do Mercado Livre.") from exc
-
-        category_ids = {str(x["category_id"]) for x in payload.get("results", []) if x.get("category_id")}
-        async def category_name(category_id: str) -> tuple[str, str | None]:
-            try:
-                async with httpx.AsyncClient(timeout=10) as client:
-                    result = await client.get(f"{self.api_url}/categories/{category_id}", headers=headers)
-                    result.raise_for_status()
-                    return category_id, result.json().get("name")
-            except (httpx.HTTPError, ValueError):
-                return category_id, None
-        category_names = dict(await asyncio.gather(*(category_name(x) for x in category_ids)))
-
-        products = []
-        for item in payload.get("results", []):
-            price = item.get("price")
-            if not item.get("id") or not item.get("title") or price is None:
-                continue
-            original = item.get("original_price")
-            discount = (
-                int(((Decimal(str(original)) - Decimal(str(price))) / Decimal(str(original))) * 100)
-                if original and Decimal(str(original)) > Decimal(str(price))
-                else None
-            )
-            products.append(
-                NormalizedProduct(
-                    marketplace="mercado_livre",
-                    external_id=str(item["id"]),
-                    title=str(item["title"]),
-                    image_url=str(item.get("thumbnail") or "").replace("http://", "https://"),
-                    product_url=str(item.get("permalink") or ""),
-                    price=Decimal(str(price)),
-                    original_price=Decimal(str(original)) if original else None,
-                    discount_percentage=discount,
-                    sales_count=item.get("sold_quantity"),
-                    stock_quantity=item.get("available_quantity"),
-                    category_id=item.get("category_id"),
-                    category_name=category_names.get(str(item.get("category_id"))),
-                    shop_id=(
-                        str(item["seller"]["id"])
-                        if isinstance(item.get("seller"), dict) and item["seller"].get("id")
-                        else None
-                    ),
-                    shop_name=(
-                        str(item["seller"].get("nickname") or "") or None
-                        if isinstance(item.get("seller"), dict)
-                        else None
-                    ),
-                )
-            )
-        return products
-
-
 class ShopeeProvider(MarketplaceProvider):
     query = """
-    query ProductOffers($keyword: String, $shopId: Int64, $itemId: Int64, $productCatId: Int, $isKeySeller: Boolean, $page: Int!, $limit: Int!) {
-      productOfferV2(keyword: $keyword, shopId: $shopId, itemId: $itemId, productCatId: $productCatId, isKeySeller: $isKeySeller, listType: 2, sortType: 5, page: $page, limit: $limit) {
+    query ProductOffers($keyword: String, $shopId: Int64, $itemId: Int64, $productCatId: Int, $isKeySeller: Boolean, $listType: Int, $sortType: Int, $page: Int!, $limit: Int!) {
+      productOfferV2(keyword: $keyword, shopId: $shopId, itemId: $itemId, productCatId: $productCatId, isKeySeller: $isKeySeller, listType: $listType, sortType: $sortType, page: $page, limit: $limit) {
         nodes {
           itemId productName productLink offerLink imageUrl priceMin priceMax
-          priceDiscountRate sales ratingStar commissionRate commission shopId shopName productCatIds
+          priceDiscountRate sales ratingStar commissionRate commission shopId shopName productCatIds periodStartTime
         }
         pageInfo { page limit hasNextPage }
       }
@@ -163,6 +87,10 @@ class ShopeeProvider(MarketplaceProvider):
                 int(filters["product_cat_id"]) if filters.get("product_cat_id") else None
             ),
             "isKeySeller": filters.get("is_key_seller"),
+            # 0 = catálogo geral; 1 = relevância. Estes padrões reproduzem a
+            # intenção da busca do comprador, em vez de priorizar comissão.
+            "listType": int(filters.get("list_type", 0)),
+            "sortType": int(filters.get("sort_type", 1)),
             "page": min(max(int(filters.get("page", 1)), 1), 100),
             "limit": min(max(int(filters.get("limit", 50)), 1), 50),
         }
@@ -218,6 +146,7 @@ class ShopeeProvider(MarketplaceProvider):
                 category_id=category_ids[-1] if category_ids else None,
                 category_ids=category_ids,
                 is_key_seller=bool(filters.get("is_key_seller")),
+                offer_start_at=_timestamp_or_none(item.get("periodStartTime")),
             ))
         return products
 
@@ -245,9 +174,14 @@ def _int_or_none(value) -> int | None:
         return None
 
 
+def _timestamp_or_none(value) -> datetime | None:
+    try:
+        return datetime.fromtimestamp(int(value), tz=UTC) if value not in (None, "") else None
+    except (TypeError, ValueError, OSError):
+        return None
+
+
 def provider_for(marketplace: str) -> MarketplaceProvider:
-    if marketplace == "mercado_livre":
-        return MercadoLivreProvider()
     if marketplace == "shopee":
         return ShopeeProvider()
     raise MarketplaceError("Marketplace não suportado.")

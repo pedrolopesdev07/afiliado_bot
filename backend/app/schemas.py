@@ -4,6 +4,7 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from app.services.publication_planning import PublicationPlan
 
 from app.db.base import (
     CandidateStatus,
@@ -217,7 +218,7 @@ class AutomationSettingsOut(AutomationSettingsIn, ORMModel):
 
 class MiningRuleIn(BaseModel):
     name: str = Field(min_length=2, max_length=150)
-    marketplace: str = Field(pattern="^(mercado_livre|shopee)$")
+    marketplace: Literal["shopee"] = "shopee"
     enabled: bool = True
     categories: list[str] = []
     required_keywords: list[str] = []
@@ -231,6 +232,7 @@ class MiningRuleIn(BaseModel):
     run_every_minutes: int = Field(default=60, ge=5, le=10080)
     bot_id: UUID | None = None
     destination_id: UUID | None = None
+    destination_ids: list[UUID] = Field(default_factory=list, max_length=20)
 
 
 class MiningRuleOut(MiningRuleIn, ORMModel):
@@ -243,8 +245,10 @@ class MiningRuleOut(MiningRuleIn, ORMModel):
 class MiningRunIn(BaseModel):
     limit: int = Field(default=50, ge=1, le=200)
     force_review: bool = False
+    delivery_mode: Literal["review", "direct"] | None = None
+    destination_ids: list[UUID] = Field(default_factory=list, max_length=20)
     search_mode: Literal["automatic", "filtered"] = "automatic"
-    marketplace: Literal["mercado_livre", "shopee"] | None = None
+    marketplace: Literal["shopee"] | None = None
     product_type: str | None = Field(default=None, max_length=100)
     category: str | None = Field(default=None, max_length=100)
     store: str | None = Field(default=None, max_length=150)
@@ -255,10 +259,12 @@ class MiningRunIn(BaseModel):
     minimum_rating: Decimal | None = Field(default=None, ge=0, le=5)
     minimum_commission_rate: Decimal | None = Field(default=None, ge=0, le=100)
     minimum_commission_value: Decimal | None = Field(default=None, ge=0)
+    discount_mode: Literal["all", "with_discount", "without_discount"] = "all"
     only_main_product: bool = False
     prefer_key_sellers: bool = True
     sort_by: Literal[
-        "relevance", "sales", "commission", "rating", "discount", "price_asc"
+        "relevance", "popular", "recent", "featured", "sales", "commission",
+        "rating", "discount", "price_asc"
     ] = "relevance"
 
 
@@ -311,12 +317,18 @@ class CandidateOut(CandidateCreate, ORMModel):
 
 
 class CandidateApprove(BaseModel):
+    plan: PublicationPlan | None = None
+    send_now: bool = True
     affiliate_url: str | None = Field(default=None, max_length=2048)
     message_text: str | None = Field(default=None, min_length=1, max_length=1024)
+    destination_ids: list[UUID] = Field(min_length=1, max_length=20)
 
 
 class CandidateBulkApprove(BaseModel):
+    plan: PublicationPlan | None = None
+    send_now: bool = True
     candidate_ids: list[UUID] = Field(min_length=1, max_length=50)
+    destination_ids: list[UUID] = Field(min_length=1, max_length=20)
 
 
 class CandidateReject(BaseModel):

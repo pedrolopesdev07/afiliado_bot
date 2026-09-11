@@ -1,6 +1,73 @@
 "use client";
+
 import Link from "next/link";
 import {usePathname} from "next/navigation";
-import {Bot,ClipboardCheck,FileClock,LayoutDashboard,RadioTower,Send,Sparkles,Zap} from "lucide-react";
-const links=[{href:"/dashboard",label:"Visão geral",icon:LayoutDashboard},{href:"/offers/new",label:"Criar mensagem",icon:Sparkles},{href:"/review",label:"Fila de revisão",icon:ClipboardCheck},{href:"/automation",label:"Automação",icon:Zap},{href:"/bots",label:"Meus bots",icon:Bot},{href:"/telegram",label:"Canais",icon:RadioTower},{href:"/logs",label:"Logs",icon:FileClock}];
-export function Shell({children}:{children:React.ReactNode}){const path=usePathname();return <div className="min-h-screen md:flex"><aside className="border-b md:border-b-0 md:border-r border-violet-400/10 bg-black/20 p-4 md:w-64 md:min-h-screen md:sticky md:top-0 md:self-start"><Link href="/dashboard" className="flex items-center gap-3 px-2 py-3 mb-4 md:mb-8"><span className="grid h-10 w-10 place-items-center rounded-xl bg-violet-600 shadow-[0_0_30px_rgba(168,85,247,.5)]"><Send size={19}/></span><div><p className="font-black tracking-tight">Oferta<span className="text-violet-400">Bot</span></p><p className="text-[10px] uppercase tracking-[.2em] text-violet-300/60">Telegram Studio</p></div></Link><nav className="flex gap-2 overflow-x-auto md:grid md:overflow-visible">{links.map(({href,label,icon:Icon})=><Link className={`flex shrink-0 items-center gap-3 rounded-xl px-3 py-3 text-sm ${path===href?"bg-violet-500/15 text-violet-200 border border-violet-400/20":"text-zinc-400 hover:bg-white/5 hover:text-white"}`} href={href} key={href}><Icon size={17}/>{label}</Link>)}</nav><div className="mt-6 rounded-xl border border-violet-400/10 bg-violet-500/5 p-3 text-xs text-violet-300/70">Modo de desenvolvimento<br/><b className="text-violet-200">Acesso sem login</b></div></aside><main className="flex-1 p-5 md:p-10 xl:p-14 max-w-7xl w-full mx-auto">{children}</main></div>}
+import {useEffect, useState} from "react";
+import {Bot, FileClock, LayoutDashboard, Moon, RadioTower, Send, Sparkles, Sun, Tags, Zap} from "lucide-react";
+
+import {OfferNavigation, isOfferPath} from "@/components/offer-navigation";
+
+const links = [
+  {href: "/dashboard", label: "Visão geral", icon: LayoutDashboard},
+  {href: "/offers/new", label: "Criar mensagem", icon: Sparkles},
+  {href: "/offers", label: "Gerenciar Ofertas", icon: Tags},
+  {href: "/automation", label: "Automação", icon: Zap},
+  {href: "/bots", label: "Meus bots", icon: Bot},
+  {href: "/telegram", label: "Canais", icon: RadioTower},
+  {href: "/logs", label: "Logs", icon: FileClock},
+];
+
+type Theme = "light" | "dark";
+
+export function Shell({children}: {children: React.ReactNode}) {
+  const path = usePathname();
+  const [theme, setTheme] = useState<Theme>("light");
+
+  useEffect(() => {
+    setTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light");
+  }, []);
+
+  function toggleTheme() {
+    const next = theme === "light" ? "dark" : "light";
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem("ofertabot-theme", next);
+    setTheme(next);
+  }
+
+  return <div className="min-h-screen md:flex">
+    <aside className="app-sidebar border-b p-4 md:sticky md:top-0 md:min-h-screen md:w-64 md:self-start md:border-b-0 md:border-r">
+      <div className="mb-4 flex items-center justify-between gap-2 md:mb-8">
+        <Link href="/dashboard" className="flex min-w-0 items-center gap-3 px-2 py-3">
+          <span className="brand-mark grid h-10 w-10 shrink-0 place-items-center rounded-[13px] bg-violet-600 text-white shadow-[0_8px_24px_rgba(0,113,227,.25)]">
+            <Send size={19}/>
+          </span>
+          <div className="min-w-0">
+            <p className="font-bold tracking-tight">Oferta<span className="text-violet-400">Bot</span></p>
+            <p className="truncate text-[10px] uppercase tracking-[.18em] text-violet-300/70">Telegram Studio</p>
+          </div>
+        </Link>
+        <button
+          type="button"
+          onClick={toggleTheme}
+          className="btn-secondary grid h-10 w-10 shrink-0 place-items-center p-0"
+          title={theme === "light" ? "Ativar modo escuro" : "Ativar modo claro"}
+          aria-label={theme === "light" ? "Ativar modo escuro" : "Ativar modo claro"}
+        >
+          {theme === "light" ? <Moon size={17}/> : <Sun size={17}/>}
+        </button>
+      </div>
+      <nav className="flex gap-2 overflow-x-auto md:grid md:overflow-visible">
+        {links.map(({href, label, icon: Icon}) => <Link
+          className={`flex shrink-0 items-center gap-3 rounded-xl border px-3 py-3 text-sm font-medium transition ${(href === "/offers" ? isOfferPath(path) : path === href) ? "border-violet-400/20 bg-violet-500/15 text-violet-400" : "border-transparent text-zinc-400 hover:bg-violet-500/5 hover:text-violet-400"}`}
+          aria-current={(href === "/offers" ? isOfferPath(path) : path === href) ? "page" : undefined}
+          href={href}
+          key={href}
+        ><Icon size={17}/>{label}</Link>)}
+      </nav>
+      <div className="mt-6 rounded-xl border border-violet-400/10 bg-violet-500/5 p-3 text-xs text-violet-300">
+        Modo de desenvolvimento<br/><b className="text-violet-400">Acesso sem login</b>
+      </div>
+    </aside>
+    <main className="mx-auto min-w-0 w-full max-w-7xl flex-1 p-5 md:p-10 xl:p-14"><OfferNavigation/>{children}</main>
+  </div>;
+}

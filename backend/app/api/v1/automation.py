@@ -2,7 +2,6 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import RedirectResponse
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,7 +11,6 @@ from app.db.base import (
     AutomationSettings,
     CandidateStatus,
     MarketplaceCategory,
-    MercadoLivreCredential,
     MiningRule,
     ProductCandidate,
     Publication,
@@ -47,15 +45,26 @@ from app.services.automation import (
 )
 from app.services.commissions import estimate_commission
 from app.services.marketplaces import NormalizedProduct
-from app.services.mercado_livre_auth import (
-    MercadoLivreAuthError,
-    authorization_url,
-    exchange_code,
-    save_credential,
-    validate_state,
-)
+from app.services.publication_planning import plan_candidate_queue, resolve_plan
 
 router = APIRouter()
+
+
+async def set_rule_destinations(
+    session: AsyncSession, user: User, item: MiningRule, destination_ids: list[UUID]
+) -> None:
+    unique_ids = list(dict.fromkeys(destination_ids))
+    destinations = (await session.scalars(select(TelegramDestination).where(
+        TelegramDestination.user_id == user.id,
+        TelegramDestination.active.is_(True),
+        TelegramDestination.bot_can_post.is_(True),
+        TelegramDestination.id.in_(unique_ids),
+    ))).all() if unique_ids else []
+    if len(destinations) != len(unique_ids):
+        raise HTTPException(422, "Um ou mais destinos são inválidos ou não permitem publicação.")
+    item.destination_ids = [str(destination_id) for destination_id in unique_ids]
+    item.destination_id = destinations[0].id if destinations else None
+    item.bot_id = destinations[0].bot_id if destinations else None
 
 
 @router.get("/marketplace-categories", response_model=list[MarketplaceCategoryOut])
@@ -72,44 +81,10 @@ async def list_marketplace_categories(
     )).all()
 
 
-@router.get("/marketplaces/mercado-livre/status")
-async def mercado_livre_status(
-    user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
-):
-    credential = (await session.execute(select(MercadoLivreCredential).where(
-        MercadoLivreCredential.user_id == user.id))).scalar_one_or_none()
-    return {"connected": credential is not None,
-            "external_user_id": credential.external_user_id if credential else None}
-
-
 @router.get("/marketplaces/shopee/status")
 async def shopee_status(user: User = Depends(current_user)):
     settings = app_settings()
     return {"configured": bool(settings.shopee_app_id and settings.shopee_secret)}
-
-
-@router.get("/marketplaces/mercado-livre/connect")
-async def mercado_livre_connect(user: User = Depends(current_user)):
-    try:
-        return {"url": authorization_url(str(user.id))}
-    except MercadoLivreAuthError as exc:
-        raise HTTPException(409, str(exc)) from exc
-
-
-@router.get("/marketplaces/mercado-livre/callback")
-async def mercado_livre_callback(
-    code: str, state: str, session: AsyncSession = Depends(get_session)
-):
-    try:
-        user_id = UUID(validate_state(state))
-        user = await session.get(User, user_id)
-        if not user or not user.is_active:
-            raise MercadoLivreAuthError("Usuário inválido.")
-        payload = await exchange_code(code)
-        await save_credential(session, user.id, payload)
-        return RedirectResponse(f"{app_settings().frontend_url}/automation?mercado_livre=connected")
-    except MercadoLivreAuthError as exc:
-        raise HTTPException(400, str(exc)) from exc
 
 
 async def settings_for(user: User, session: AsyncSession) -> AutomationSettings:
@@ -131,6 +106,7 @@ async def default_rule_for(user: User, session: AsyncSession) -> MiningRule:
         select(MiningRule)
         .where(
             MiningRule.user_id == user.id,
+            MiningRule.marketplace == "shopee",
             MiningRule.name == "Automação inteligente",
         )
         .order_by(MiningRule.created_at)
@@ -156,7 +132,10 @@ async def default_rule_for(user: User, session: AsyncSession) -> MiningRule:
         run_every_minutes=30,
         bot_id=destination.bot_id if destination else None,
         destination_id=destination.id if destination else None,
+        destination_ids=[str(destination.id)] if destination else [],
         filters={
+            "delivery_mode": "review",
+            "mining_enabled": False,
             "category_mode": "random",
             "minimum_discount": 10,
             "minimum_sales": 100,
@@ -196,8 +175,11 @@ async def update_settings(
     if data.scheduled_send_enabled and data.operation_mode.value != "automatic":
         raise HTTPException(422, "O envio em massa exige Autoprovação + envio.")
     item = await settings_for(user, session)
-    for key, value in data.model_dump().items():
+    values = data.model_dump(exclude={"destination_ids", "destination_id", "bot_id"})
+    for key, value in values.items():
         setattr(item, key, value)
+    selected_ids = data.destination_ids or ([data.destination_id] if data.destination_id else [])
+    await set_rule_destinations(session, user, item, selected_ids)
     if data.enabled and data.operation_mode.value == "automatic":
         destination = (await session.scalars(select(TelegramDestination).where(
             TelegramDestination.user_id == user.id,
@@ -212,6 +194,7 @@ async def update_settings(
         rules = (await session.scalars(select(MiningRule).where(
             MiningRule.user_id == user.id,
             MiningRule.enabled.is_(True),
+        MiningRule.marketplace == "shopee",
         ))).all()
         for rule in rules:
             if not rule.destination_id:
@@ -249,6 +232,7 @@ async def update_continuous_settings(
             raise HTTPException(422, "Conecte um canal com permissão antes da publicação automática.")
         rules = (await session.scalars(select(MiningRule).where(
             MiningRule.user_id == user.id, MiningRule.enabled.is_(True),
+        MiningRule.marketplace == "shopee",
         ))).all()
         for rule in rules:
             if not rule.destination_id:
@@ -328,7 +312,9 @@ async def create_rule(
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    item = MiningRule(user_id=user.id, **data.model_dump())
+    values = data.model_dump(exclude={"destination_ids", "destination_id", "bot_id"})
+    item = MiningRule(user_id=user.id, **values)
+    await set_rule_destinations(session, user, item, data.destination_ids)
     session.add(item)
     await session.commit()
     await session.refresh(item)
@@ -342,7 +328,16 @@ async def run_enabled_rules(
     session: AsyncSession = Depends(get_session),
 ):
     limit = data.limit if data else 50
-    force_review = data.force_review if data else False
+    force_review = (data.force_review or data.delivery_mode is not None) if data else False
+    if data and data.delivery_mode == "direct":
+        targets = (await session.scalars(select(TelegramDestination).where(
+            TelegramDestination.user_id == user.id,
+            TelegramDestination.id.in_(data.destination_ids),
+            TelegramDestination.active.is_(True),
+            TelegramDestination.bot_can_post.is_(True),
+        ))).all()
+        if not data.destination_ids or len(targets) != len(set(data.destination_ids)):
+            raise HTTPException(422, "Selecione grupos válidos para publicar diretamente.")
     filtered = bool(data and data.search_mode == "filtered")
     if data and data.minimum_price is not None and data.maximum_price is not None:
         if data.maximum_price < data.minimum_price:
@@ -354,7 +349,7 @@ async def run_enabled_rules(
         TelegramDestination.active.is_(True),
         TelegramDestination.bot_can_post.is_(True),
     ).order_by(TelegramDestination.created_at))).first()
-    if automation.enabled and automation.operation_mode.value == "automatic" and not destination:
+    if not force_review and automation.enabled and automation.operation_mode.value == "automatic" and not destination:
         raise HTTPException(
             422,
             "Autoprovação ativa, mas não existe canal com permissão para receber as ofertas.",
@@ -362,6 +357,7 @@ async def run_enabled_rules(
     rules = (await session.scalars(select(MiningRule).where(
         MiningRule.user_id == user.id,
         MiningRule.enabled.is_(True),
+        MiningRule.marketplace == "shopee",
     ).order_by(MiningRule.created_at))).all()
     if filtered and data and data.marketplace:
         rules = [rule for rule in rules if rule.marketplace == data.marketplace]
@@ -378,8 +374,10 @@ async def run_enabled_rules(
             minimum_discount=0,
             minimum_sales=0,
             run_every_minutes=60,
+            filters={"mining_enabled": False, "delivery_mode": "review"},
             bot_id=destination.bot_id if destination else None,
             destination_id=destination.id if destination else None,
+            destination_ids=[str(destination.id)] if destination else [],
         )
         session.add(default_rule)
         await session.commit()
@@ -422,8 +420,9 @@ async def run_enabled_rules(
             "minimum_rating": data.minimum_rating,
             "minimum_commission_rate": data.minimum_commission_rate,
             "minimum_commission_value": data.minimum_commission_value,
+            "discount_mode": data.discount_mode,
             "search_term": data.product_type,
-            "only_main_product": data.only_main_product,
+            "only_main_product": data.only_main_product or bool(data.product_type),
             "prefer_key_sellers": data.prefer_key_sellers,
             "sort_by": data.sort_by,
         }
@@ -439,7 +438,23 @@ async def run_enabled_rules(
             failures.append({"rule_id": str(rule.id), "name": rule.name, "error": run.error_message})
     if len(failures) == len(rules):
         raise HTTPException(502, failures[0]["error"] or "Falha ao executar as fontes.")
-    sent = await process_publication_queue(session)
+    sent = 0
+    if data and data.delivery_mode == "direct":
+        selected = (await session.scalars(select(ProductCandidate).where(
+            ProductCandidate.user_id == user.id,
+            ProductCandidate.id.in_([UUID(str(identity)) for identity in candidate_ids]),
+            ProductCandidate.status == CandidateStatus.pending_review,
+        ).with_for_update())).all()
+        for candidate in selected:
+            if candidate.affiliate_url:
+                await promote_candidate(session, candidate, require_automatic=False,
+                                        destination_ids=data.destination_ids)
+        await session.commit()
+        for candidate in selected:
+            sent += await process_publication_queue(session, user_id=user.id,
+                                                     candidate_id=candidate.id, force=True)
+    elif not force_review:
+        sent = await process_publication_queue(session, user_id=user.id)
     return {
         "rules_run": len(rules), "found": found, "accepted": accepted,
         "failures": failures, "created_default": created_default,
@@ -565,34 +580,50 @@ async def approve_candidates_bulk(
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    destination = (await session.scalars(select(TelegramDestination).where(
+    if data.plan:
+        try:
+            resolve_plan(data.plan)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if data.send_now and data.plan.mode != "queue":
+            raise HTTPException(422, "Escolha agendar ou postar agora.")
+    destination_ids = list(dict.fromkeys(data.destination_ids))
+    destinations = (await session.scalars(select(TelegramDestination).where(
         TelegramDestination.user_id == user.id,
         TelegramDestination.active.is_(True),
         TelegramDestination.bot_can_post.is_(True),
-    ).order_by(TelegramDestination.created_at))).first()
-    if not destination:
+        TelegramDestination.id.in_(destination_ids),
+    ))).all()
+    if len(destinations) != len(destination_ids):
         raise HTTPException(
             422,
-            "Conecte um canal ou grupo com permissão de publicação antes de enviar.",
+            "Selecione um ou mais grupos válidos com permissão de publicação.",
         )
     unique_ids = list(dict.fromkeys(data.candidate_ids))
     candidates = (await session.scalars(select(ProductCandidate).where(
         ProductCandidate.user_id == user.id,
         ProductCandidate.id.in_(unique_ids),
         ProductCandidate.status == CandidateStatus.pending_review,
-    ))).all()
+    ).order_by(ProductCandidate.id).with_for_update())).all()
     by_id = {candidate.id: candidate for candidate in candidates}
     missing = [str(candidate_id) for candidate_id in unique_ids if candidate_id not in by_id]
     if missing:
         raise HTTPException(409, "Uma ou mais ofertas selecionadas já foram revisadas.")
+    if not data.send_now and any(not candidate.affiliate_url for candidate in candidates):
+        raise HTTPException(422, "Complete os links afiliados antes de adicionar as ofertas à fila.")
     for candidate_id in unique_ids:
-        await promote_candidate(session, by_id[candidate_id], require_automatic=False)
+        await promote_candidate(
+            session, by_id[candidate_id], require_automatic=False,
+            destination_ids=destination_ids,
+        )
+        await plan_candidate_queue(session, candidate_id, data.plan)
     await session.commit()
     sent = 0
-    for candidate_id in unique_ids:
-        sent += await process_publication_queue(
-            session, candidate_id=candidate_id, force=True, limit=1
-        )
+    if data.send_now:
+        for candidate_id in unique_ids:
+            sent += await process_publication_queue(
+                session, user_id=user.id, candidate_id=candidate_id, force=True, limit=50
+            )
     return {"approved": len(unique_ids), "sent": sent}
 
 
@@ -603,27 +634,43 @@ async def approve_candidate(
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    item = await session.get(ProductCandidate, candidate_id)
+    if data.plan:
+        try:
+            resolve_plan(data.plan)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if data.send_now and data.plan.mode != "queue":
+            raise HTTPException(422, "Escolha agendar ou postar agora.")
+    item = await session.scalar(select(ProductCandidate).where(
+        ProductCandidate.id == candidate_id, ProductCandidate.user_id == user.id,
+    ).with_for_update())
     if not item or item.user_id != user.id:
         raise HTTPException(404, "Candidato não encontrado")
     if item.status != CandidateStatus.pending_review:
         raise HTTPException(409, "Este candidato já foi revisado")
-    destination = (await session.scalars(select(TelegramDestination).where(
+    if not data.send_now and not (data.affiliate_url or item.affiliate_url):
+        raise HTTPException(422, "Complete o link afiliado antes de adicionar à fila.")
+    destination_ids = list(dict.fromkeys(data.destination_ids))
+    destinations = (await session.scalars(select(TelegramDestination).where(
         TelegramDestination.user_id == user.id,
         TelegramDestination.active.is_(True),
         TelegramDestination.bot_can_post.is_(True),
-    ).order_by(TelegramDestination.created_at))).first()
-    if not destination:
+        TelegramDestination.id.in_(destination_ids),
+    ))).all()
+    if len(destinations) != len(destination_ids):
         raise HTTPException(
             422,
-            "Conecte um canal ou grupo com permissão de publicação antes de aprovar.",
+            "Selecione um ou mais grupos válidos com permissão de publicação.",
         )
     offer = await promote_candidate(
         session, item, message_text=data.message_text,
         affiliate_url=data.affiliate_url, require_automatic=False,
+        destination_ids=destination_ids,
     )
+    await plan_candidate_queue(session, item.id, data.plan)
     await session.commit()
-    await process_publication_queue(session, candidate_id=item.id, force=True)
+    if data.send_now:
+        await process_publication_queue(session, user_id=user.id, candidate_id=item.id, force=True)
     await session.refresh(offer, ["product"])
     return offer
 

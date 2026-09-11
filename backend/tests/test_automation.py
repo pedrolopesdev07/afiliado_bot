@@ -1,10 +1,8 @@
 from decimal import Decimal
 from types import SimpleNamespace
-from uuid import uuid4
 
-from app.services.automation import score_product
+from app.services.automation import is_accessory, score_product
 from app.services.marketplaces import NormalizedProduct
-from app.services.mercado_livre_auth import authorization_url, validate_state
 
 
 def product(**overrides):
@@ -64,6 +62,16 @@ def test_main_product_ranks_above_high_commission_accessory():
     assert score_product(phone, search_rule)[0] > score_product(accessory, search_rule)[0]
 
 
+def test_main_product_search_filters_accessories_but_allows_accessory_intent():
+    case = product(title="Capinha transparente para iPhone 17")
+    assert is_accessory(case, "iphone 17") is True
+    assert score_product(
+        case,
+        rule(required_keywords=["iphone 17"], search_term="iphone 17", only_main_product=True),
+    )[2] is False
+    assert is_accessory(case, "capinha iphone 17") is False
+
+
 def test_score_applies_price_sales_rating_category_and_store_filters():
     filtered_rule = rule(
         minimum_price=Decimal("50"), maximum_price=Decimal("100"), minimum_sales=150,
@@ -77,14 +85,3 @@ def test_score_applies_price_sales_rating_category_and_store_filters():
     assert score_product(matching, rule(store="outra loja"))[2] is False
 
 
-def test_oauth_state_is_signed(monkeypatch):
-    from app.core import config
-
-    config.get_settings.cache_clear()
-    monkeypatch.setenv("MERCADO_LIVRE_CLIENT_ID", "123")
-    monkeypatch.setenv("MERCADO_LIVRE_CLIENT_SECRET", "secret")
-    user_id = str(uuid4())
-    url = authorization_url(user_id)
-    state = url.split("state=", 1)[1]
-    assert validate_state(state) == user_id
-    config.get_settings.cache_clear()

@@ -32,6 +32,8 @@ async def test_shopee_normalizes_affiliate_offer(monkeypatch):
         assert request.headers["Authorization"].startswith("SHA256 Credential=123")
         body = json.loads(request.content)
         assert body["variables"]["keyword"] == "fone bluetooth"
+        assert body["variables"]["listType"] == 0
+        assert body["variables"]["sortType"] == 1
         return httpx.Response(200, json={"data": {"productOfferV2": {"nodes": [{
             "itemId": "42", "productName": "Fone Bluetooth",
             "productLink": "https://shopee.com.br/product/1/42",
@@ -40,6 +42,7 @@ async def test_shopee_normalizes_affiliate_offer(monkeypatch):
             "priceDiscountRate": 20, "sales": 500, "ratingStar": 4.8,
             "commissionRate": "12.5%", "commission": "10.00",
             "productCatIds": [100535, 100582, 100625],
+            "periodStartTime": 1_700_000_000,
         }]}}})
 
     transport = httpx.MockTransport(handler)
@@ -67,3 +70,4 @@ async def test_shopee_normalizes_affiliate_offer(monkeypatch):
     assert str(products[0].commission_rate) == "12.5"
     assert products[0].category_id == "100625"
     assert products[0].category_ids == ["100535", "100582", "100625"]
+    assert products[0].offer_start_at is not None
