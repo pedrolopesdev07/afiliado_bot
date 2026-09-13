@@ -4,7 +4,6 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from app.services.publication_planning import PublicationPlan
 
 from app.db.base import (
     CandidateStatus,
@@ -14,6 +13,7 @@ from app.db.base import (
     OperationMode,
     PublicationStatus,
 )
+from app.services.publication_planning import PublicationPlan
 
 
 class ORMModel(BaseModel):

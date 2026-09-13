@@ -1,4 +1,5 @@
 import hashlib
+import logging
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -35,8 +36,8 @@ from app.db.base import (
 from app.services.commissions import estimate_commission
 from app.services.copy import CopyGenerator
 from app.services.marketplaces import NormalizedProduct, provider_for
-from app.services.telegram import TelegramError, TelegramService
 from app.services.publication_planning import PublicationPolicy
+from app.services.telegram import TelegramDeliveryUnknown, TelegramError, TelegramService
 
 copy_generator = CopyGenerator()
 telegram = TelegramService()
@@ -701,6 +702,14 @@ async def process_publication_queue(
             bot_lock = int.from_bytes(hashlib.sha256(f"queue-bot:{item.bot_id}".encode()).digest()[:8], "big", signed=True)
             await session.execute(text("select pg_advisory_xact_lock(:key)"), {"key": bot_lock})
         now = datetime.now(UTC)
+        in_flight = await session.scalar(select(PublicationQueue.id).where(
+            PublicationQueue.bot_id == item.bot_id,
+            PublicationQueue.status == QueueStatus.processing,
+        ).limit(1))
+        if in_flight:
+            item.last_error = "Aguardando a confirmação de outro envio deste bot. Confira os itens em andamento."
+            await session.commit()
+            continue
         if item.link_batch_id:
             settings = await session.scalar(select(LinkImportBatch).where(
                 LinkImportBatch.id == item.link_batch_id,
@@ -777,7 +786,7 @@ async def process_publication_queue(
             item.status, item.last_error = QueueStatus.failed, "Bot, destino ou oferta indisponível."
             continue
         product = await session.get(Product, offer.product_id)
-        if product:
+        if product and session.get_bind().dialect.name == "postgresql":
             lock_material = (
                 f"{item.destination_id}:{product.marketplace}:{product.external_id}".encode()
             )
@@ -809,14 +818,27 @@ async def process_publication_queue(
                 candidate.status = CandidateStatus.published
             await session.commit()
             continue
+        try:
+            token = decrypt_token(bot.token_encrypted)
+        except ValueError:
+            item.status, item.last_error = QueueStatus.failed, "Não foi possível ler o token do bot. Revise sua configuração."
+            await session.commit()
+            continue
         publication = Publication(offer_id=offer.id, bot_id=bot.id, destination_id=dest.id,
             text=offer.edited_text or offer.generated_text, status=PublicationStatus.sending)
         session.add(publication)
         item.status, item.attempts, item.locked_at = QueueStatus.processing, item.attempts + 1, now
-        await session.flush()
+        item.last_error = "Envio iniciado. Se não houver confirmação, confira o canal antes de liberar uma nova tentativa."
+        # Persist the claim before the external side effect. A crash must not
+        # restore a pending item that Telegram may already have received.
+        await session.commit()
         try:
+            await session.refresh(item, with_for_update=True)
+            if item.status != QueueStatus.processing:
+                await session.commit()
+                continue
             publication.telegram_message_id = await telegram.send(
-                decrypt_token(bot.token_encrypted), dest.chat_id, publication.text,
+                token, dest.chat_id, publication.text,
                 product.image_url if product else None,
             )
             publication.status, publication.sent_at = PublicationStatus.sent, datetime.now(UTC)
@@ -826,7 +848,10 @@ async def process_publication_queue(
             if candidate:
                 candidate.status = CandidateStatus.published
             sent += 1
-        except (TelegramError, ValueError) as exc:
+        except TelegramDeliveryUnknown as exc:
+            publication.error_message = str(exc)
+            item.last_error = str(exc)
+        except TelegramError as exc:
             publication.status, publication.error_message = PublicationStatus.failed, str(exc)
             item.last_error = str(exc)
             item.status = QueueStatus.failed if item.attempts >= item.maximum_attempts else QueueStatus.pending
@@ -834,6 +859,10 @@ async def process_publication_queue(
             session.add(SystemEvent(user_id=item.user_id, severity="error",
                 code="TELEGRAM_PUBLICATION_FAILED", message="Falha ao publicar no Telegram",
                 details={"destination_id": str(item.destination_id), "error": str(exc)}))
+        except Exception:
+            logging.exception("publication_delivery_unknown", extra={"queue_id": str(item.id)})
+            publication.error_message = "Resultado do envio desconhecido. Confira o canal."
+            item.last_error = publication.error_message
         await session.commit()
     await session.commit()
     return sent

@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import current_user
+from app.api.v1.aliexpress import router as aliexpress_router
 from app.api.v1.automation import router as automation_router
 from app.api.v1.link_imports import router as link_imports_router
 from app.api.v1.mercado_livre import router as mercado_livre_router
@@ -45,7 +46,7 @@ from app.schemas import (
 )
 from app.services.copy import CopyGenerator
 from app.services.product_import import ProductImporter, ProductImportError
-from app.services.telegram import TelegramError, TelegramService
+from app.services.telegram import TelegramDeliveryUnknown, TelegramError, TelegramService
 
 router = APIRouter()
 telegram = TelegramService()
@@ -53,6 +54,7 @@ copy_generator = CopyGenerator()
 product_importer = ProductImporter()
 router.include_router(automation_router)
 router.include_router(mercado_livre_router)
+router.include_router(aliexpress_router)
 router.include_router(link_imports_router)
 router.include_router(offer_workflow_router)
 
@@ -458,6 +460,8 @@ async def send_publication(
         pub.status = PublicationStatus.sent
         pub.sent_at = datetime.now(UTC)
         offer.status = OfferStatus.published
+    except TelegramDeliveryUnknown as exc:
+        pub.error_message = str(exc)
     except TelegramError as exc:
         pub.status = PublicationStatus.failed
         pub.error_message = str(exc)

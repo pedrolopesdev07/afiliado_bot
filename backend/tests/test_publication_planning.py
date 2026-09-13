@@ -3,8 +3,14 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
-from app.services.publication_planning import PublicationPlan, PublicationPolicy, resolve_plan
-from app.services.publication_planning import RHYTHM_PRESETS, RhythmProfile, validate_rhythm_profiles
+from app.services.publication_planning import (
+    RHYTHM_PRESETS,
+    PublicationPlan,
+    PublicationPolicy,
+    RhythmProfile,
+    resolve_plan,
+    validate_rhythm_profiles,
+)
 
 
 def test_reject_duplicate_rhythm_settings_and_names():

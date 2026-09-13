@@ -246,6 +246,9 @@ class BatchDatabaseTests(unittest.IsolatedAsyncioTestCase):
         migration = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(migration)
         async with self.engine.begin() as connection:
+            # Captures were introduced in 0013 and reference selections. They
+            # must not be present in the pre-0012 fixture reconstructed here.
+            await connection.execute(text("DROP TABLE mercado_livre_captures"))
             await connection.execute(
                 text(
                     "DROP TABLE affiliate_selection_items, affiliate_batches, affiliate_selections"

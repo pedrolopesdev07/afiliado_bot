@@ -3,8 +3,6 @@ from datetime import UTC, datetime, timedelta
 from random import Random
 from zoneinfo import ZoneInfo
 
-from app.services.publication_planning import PublicationPolicy
-
 
 def aware(value):
     return value.replace(tzinfo=UTC) if value and value.tzinfo is None else value
@@ -13,6 +11,9 @@ def aware(value):
 def diagnose(q, settings, policy, bot, dest, history, product, now=None):
     now = now or datetime.now(UTC)
     local = now.astimezone(ZoneInfo("America/Sao_Paulo"))
+    if q.status == "processing":
+        locked = aware(getattr(q, "locked_at", None))
+        return {"delay_reason": "delivery_unknown" if locked and now >= locked + timedelta(minutes=5) else "sending", "eligible_at": None}
     if q.status != "pending":
         return {"delay_reason": None, "eligible_at": None}
     reason, eligible = None, None

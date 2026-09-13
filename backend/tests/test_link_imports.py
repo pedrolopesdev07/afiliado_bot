@@ -1,3 +1,5 @@
+import asyncio
+import os
 import unittest
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -47,7 +49,9 @@ from app.db.base import (
     Offer,
     Product,
     ProductCandidate,
+    Publication,
     PublicationQueue,
+    PublicationStatus,
     QueueStatus,
     TelegramBot,
     TelegramDestination,
@@ -58,7 +62,7 @@ from app.services.automation import process_publication_queue, scan_due_rules, s
 from app.services.marketplaces import NormalizedProduct
 from app.services.product_import import ImportedProduct, ProductImportError
 from app.services.publication_planning import PublicationPlan, PublicationPolicy
-from app.services.telegram import TelegramError
+from app.services.telegram import TelegramDeliveryUnknown, TelegramError
 
 
 @compiles(JSONB, "sqlite")
@@ -67,15 +71,20 @@ def sqlite_jsonb(_type, compiler, **kwargs):
 
 
 class LinkImportsTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    database_url = "sqlite+aiosqlite:///:memory:"
 
-        @event.listens_for(self.engine.sync_engine, "connect")
-        def sqlite_lock(connection, _record):
-            connection.create_function("pg_advisory_xact_lock", 1, lambda value: None)
+    async def asyncSetUp(self):
+        self.engine = create_async_engine(self.database_url)
+
+        if self.engine.dialect.name == "sqlite":
+            @event.listens_for(self.engine.sync_engine, "connect")
+            def sqlite_lock(connection, _record):
+                connection.create_function("pg_advisory_xact_lock", 1, lambda value: None)
 
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         async with self.engine.begin() as connection:
+            if self.engine.dialect.name == "postgresql":
+                await connection.run_sync(Base.metadata.drop_all)
             await connection.run_sync(Base.metadata.create_all)
         async with self.sessions() as session:
             self.user = User(email="links@test.local", password_hash="test")
@@ -517,6 +526,64 @@ class LinkImportsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["sent"], 1)
                 self.assertIsNone(result["batch"]["items"][0]["queue"][0]["error"])
 
+    async def test_unknown_delivery_requires_manual_resolution(self):
+        async with self.sessions() as session:
+            batch = await self.imported(session)
+            data = EnqueueIn(item_ids=[batch["items"][0]["id"]], destination_ids=[self.dest.id], send_now=True)
+            with patch("app.services.automation.telegram.send", new_callable=AsyncMock) as send, patch(
+                "app.services.automation.decrypt_token", return_value="test"
+            ):
+                send.side_effect = TelegramDeliveryUnknown("Confira o canal")
+                await enqueue(batch["id"], data, self.user, session)
+                row = await session.scalar(select(PublicationQueue))
+                self.assertEqual(row.status, QueueStatus.processing)
+                await enqueue(batch["id"], data, self.user, session)
+                self.assertEqual(send.await_count, 1)
+                with self.assertRaises(HTTPException):
+                    await queue_action(row.id, QueueAction(action="retry"), self.user, session)
+                with self.assertRaises(HTTPException):
+                    await queue_action(row.id, QueueAction(action="confirm_sent"), self.user, session)
+                row.locked_at = datetime.now(UTC) - timedelta(minutes=6)
+                await session.commit()
+                rows = await publication_queue(self.user, session)
+                self.assertEqual(rows[0]["delay_reason"], "delivery_unknown")
+                await queue_action(row.id, QueueAction(action="confirm_sent"), self.user, session)
+                self.assertEqual(row.status, QueueStatus.completed)
+                publication = await session.scalar(select(Publication))
+                self.assertEqual(publication.status, PublicationStatus.sent)
+                await enqueue(batch["id"], data, self.user, session)
+                self.assertEqual(send.await_count, 1)
+
+    async def test_crash_after_send_keeps_durable_claim(self):
+        async with self.sessions() as session:
+            batch = await self.imported(session)
+            data = EnqueueIn(item_ids=[batch["items"][0]["id"]], destination_ids=[self.dest.id], send_now=True)
+
+            async def crash(*args):
+                # Simulate process termination after Telegram receives the request.
+                raise SystemExit("worker stopped")
+
+            with patch("app.services.automation.telegram.send", side_effect=crash) as send, patch(
+                "app.services.automation.decrypt_token", return_value="test"
+            ):
+                with self.assertRaises(SystemExit):
+                    await enqueue(batch["id"], data, self.user, session)
+                await session.rollback()
+        async with self.sessions() as session:
+            row = await session.scalar(select(PublicationQueue))
+            self.assertEqual(row.status, QueueStatus.processing)
+            self.assertEqual((await session.scalar(select(Publication))).status, PublicationStatus.sending)
+            row.locked_at = datetime.now(UTC) - timedelta(minutes=6)
+            await session.commit()
+            await queue_action(row.id, QueueAction(action="confirm_not_sent"), self.user, session)
+            self.assertEqual(row.status, QueueStatus.failed)
+            with patch("app.services.automation.telegram.send", new_callable=AsyncMock, return_value="42") as send, patch(
+                "app.services.automation.decrypt_token", return_value="test"
+            ):
+                await queue_action(row.id, QueueAction(action="send"), self.user, session)
+                self.assertEqual(send.await_count, 1)
+                self.assertEqual(row.status, QueueStatus.completed)
+
     def test_rejects_invalid_schedule(self):
         for data in (
             {"minimum_interval_minutes": 0},
@@ -525,3 +592,48 @@ class LinkImportsTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaises(ValidationError):
                 SettingsIn(**data)
+
+
+@unittest.skipUnless(
+    os.environ.get("TEST_DATABASE_URL", "").rsplit("/", 1)[-1] == "codex_miner_test",
+    "Use the dedicated codex_miner_test PostgreSQL database",
+)
+class PostgresLinkImportsTests(LinkImportsTests):
+    database_url = os.environ.get("TEST_DATABASE_URL", "")
+
+    async def test_concurrent_workers_do_not_send_while_bot_has_inflight_item(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        async with self.sessions() as session:
+            batch = await self.imported(session)
+            await enqueue(batch["id"], EnqueueIn(item_ids=[batch["items"][0]["id"]],
+                          destination_ids=[self.dest.id]), self.user, session)
+            original = await session.scalar(select(PublicationQueue))
+            extra = PublicationQueue(user_id=self.user.id, link_batch_id=batch["id"],
+                offer_id=original.offer_id, bot_id=original.bot_id, destination_id=original.destination_id,
+                idempotency_key="concurrent-test", available_at=datetime.now(UTC), status=QueueStatus.pending)
+            session.add(extra)
+            await session.commit()
+            first_id, second_id = original.id, extra.id
+
+        async def slow_send(*args):
+            started.set()
+            await release.wait()
+            return "42"
+
+        async def worker(identity):
+            async with self.sessions() as session:
+                return await process_publication_queue(session, queue_ids=[identity],
+                    link_batch_id=batch["id"], user_id=self.user.id, force=True)
+
+        with patch("app.services.automation.telegram.send", side_effect=slow_send) as send, patch(
+            "app.services.automation.decrypt_token", return_value="test"
+        ):
+            task = asyncio.create_task(worker(first_id))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=10)
+                self.assertEqual(await asyncio.wait_for(worker(first_id), timeout=10), 0)
+                self.assertEqual(await asyncio.wait_for(worker(second_id), timeout=10), 0)
+                self.assertEqual(send.await_count, 1)
+            finally:
+                release.set()
+                await asyncio.wait_for(task, timeout=10)

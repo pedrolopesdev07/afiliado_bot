@@ -2,6 +2,7 @@ import Link from "next/link";
 import {ArrowRight, ClipboardCheck, Send, Sparkles, Zap} from "lucide-react";
 
 const services = [
+  {name: "AliExpress", href: "/aliexpress", image: "", color: "#ff474c", description: "Capture anúncios e converta até 150 links por CSV no portal de afiliados.", tools: [{label: "Capturas da extensão", icon: Sparkles}, {label: "CSV e links em lote", icon: Send}]},
   {name: "Mercado Livre", href: "/mercado-livre", image: "/marketplaces/mercado-livre.png", color: "#ffe600", description: "Encontre produtos e organize seus links para publicar ofertas.", tools: [{label: "Minerador Mercado Livre", icon: Sparkles}, {label: "Links em lote", icon: Send}]},
   {name: "Shopee", href: "/shopee", image: "/marketplaces/shopee.svg", color: "#ee4d2d", description: "Busque ofertas e escolha entre enviar para revisão ou publicar nos grupos.", tools: [{label: "Minerador Shopee", icon: Sparkles}, {label: "Mineração recorrente", icon: Zap}]},
 ];
@@ -16,7 +17,7 @@ export default function OffersPage() {
     <div className="grid gap-6 md:grid-cols-2">
       {services.map(service => <Link key={service.name} href={service.href} className="group relative flex flex-col overflow-hidden rounded-3xl border border-[var(--line)] bg-[var(--surface)] shadow-[var(--shadow)] transition hover:-translate-y-1 hover:border-violet-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-violet-400">
         <div className="flex h-44 items-center justify-center" style={{background: service.color}}>
-          <img src={service.image} alt={`Ilustração ${service.name}`} width={service.name === "Mercado Livre" ? 450 : 112} height={service.name === "Mercado Livre" ? 444 : 112} className={service.name === "Mercado Livre" ? "h-full w-full object-cover" : "h-28 w-28 object-contain"}/>
+          {service.image ? <img src={service.image} alt={`Ilustração ${service.name}`} width={service.name === "Mercado Livre" ? 450 : 112} height={service.name === "Mercado Livre" ? 444 : 112} className={service.name === "Mercado Livre" ? "h-full w-full object-cover" : "h-28 w-28 object-contain"}/> : <span className="text-4xl font-bold text-white">AliExpress</span>}
         </div>
         <div className="flex flex-1 flex-col p-6 md:p-8">
           <h2 className="text-2xl font-bold">{service.name}</h2>

@@ -445,6 +445,20 @@ class MercadoLivreCapture(Base, TimestampMixin):
     selection_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("affiliate_selections.id"))
 
 
+class AliExpressCapture(Base, TimestampMixin):
+    __tablename__ = "aliexpress_captures"
+    __table_args__ = (UniqueConstraint("user_id", "capture_key"),)
+    id: Mapped[uuid.UUID] = pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    capture_key: Mapped[uuid.UUID] = mapped_column()
+    input_digest: Mapped[str] = mapped_column(String(64))
+    name: Mapped[str] = mapped_column(String(150))
+    source_url: Mapped[str] = mapped_column(Text)
+    items: Mapped[list] = mapped_column(JSONB)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    selection_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("affiliate_selections.id"))
+
+
 class AffiliateBatch(Base, TimestampMixin):
     __tablename__ = "affiliate_batches"
     __table_args__ = (UniqueConstraint("selection_id", "number"), CheckConstraint("number > 0"))

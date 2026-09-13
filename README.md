@@ -24,7 +24,7 @@ Crie o bot conversando com `@BotFather`, copie o token e cadastre-o no painel. A
 
 ## Limitações atuais
 
-Ofertas são cadastradas manualmente. Mercado Livre e Shopee têm contratos de provider, mas nenhuma integração falsa ou scraping frágil foi incluído. Agendamento, fila, busca automática, afiliados automáticos, recuperação de senha e multiusuário ficam para as fases seguintes. Em produção, sirva frontend/backend sob HTTPS para habilitar cookie `Secure`.
+O sistema já oferece cadastro manual, captura pela extensão do Mercado Livre, importação de links, revisão, múltiplos destinos e fila com agendamento, limites e horários. A Shopee possui scanner pela API oficial. A leitura de páginas públicas depende dos dados disponibilizados pelo marketplace e pode falhar; nesse caso, use a extensão ou o cadastro manual. Recuperação de senha, gestão multiusuário, assinaturas e métricas de conversão ficam para fases seguintes. Em produção, sirva frontend/backend sob HTTPS para habilitar cookie `Secure`.
 
 Veja [arquitetura](docs/ARCHITECTURE.md) e [roadmap](docs/ROADMAP.md).
 
@@ -44,3 +44,15 @@ backend. A busca usa a Affiliate Open API GraphQL, prioriza comissão, desconto,
 vendas e avaliação, e salva o `offerLink` com tracking. No modo manual os itens
 ficam em revisão; no modo automático, regras com bot e destino promovem e
 enfileiram as ofertas sem intervenção.
+
+## Confiabilidade dos envios
+
+A fila registra a tentativa antes de enviar ao Telegram. Timeout, perda de conexão ou interrupção do worker deixam o item em andamento, sem reenvio automático. Outros envios do mesmo bot aguardam a confirmação.
+
+Após cinco minutos, a central de automação permite informar **Conferi: a mensagem chegou** ou **Conferi: a mensagem não chegou**. A segunda opção registra uma falha; use **Voltar à fila** ou **Postar agora** somente depois de conferir o canal.
+
+## Validação local
+
+Instale as dependências no mesmo ambiente usado pelos testes: `python -m pip install -e ".[dev]"` dentro de `backend`. `tzdata` já faz parte dessas dependências e fornece os horários de Brasília no Windows. Execute `python -m pytest -q` e `python -m ruff check .`. No frontend, execute `npm ci`, `npm test` e `npm run build`. No PowerShell com scripts desabilitados, use `npm.cmd`.
+
+Os testes PostgreSQL exigem `TEST_DATABASE_URL` apontando para um banco exclusivo chamado `codex_miner_test`; eles recriam suas tabelas. Sem essa configuração, esses testes são ignorados. Os demais testes de publicação usam SQLite e Telegram simulado, sem enviar mensagens reais.

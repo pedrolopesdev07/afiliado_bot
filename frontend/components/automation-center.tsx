@@ -78,6 +78,8 @@ const statusName: Record<string, string> = {
   cancelled: "Cancelado",
 };
 const delayLabels: Record<string, string> = {
+  delivery_unknown: "Envio sem confirmação. Confira a mensagem no canal e informe o resultado abaixo.",
+  sending: "Aguardando confirmação do Telegram",
   ready: "Pronta para processamento", paused: "Automação pausada", scheduled: "Programada",
   rhythm: "Intervalo entre posts", hours: "Fora do horário", weekday: "Dia não permitido",
   hourly: "Limite por hora", daily: "Limite diário", duplicate: "Produto repetido",
@@ -348,7 +350,7 @@ function QueueCard({
   });
   const locked = ["processing", "completed"].includes(item.status);
   const action = useMutation({
-    mutationFn: (mode: "save" | "cancel" | "retry" | "send") =>
+    mutationFn: (mode: "save" | "cancel" | "retry" | "send" | "confirm_sent" | "confirm_not_sent") =>
       api(
         `/automation/publication-queue/${item.id}${mode === "save" ? "" : "/action"}`,
         {
@@ -381,6 +383,16 @@ function QueueCard({
         </span>
       </div>
       {item.delay_reason && <p className="rounded-lg border border-[var(--line)] p-2 text-sm">{delayLabels[item.delay_reason] ?? item.delay_reason}{item.eligible_at && ` · A partir de ${new Date(item.eligible_at).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" })}`}</p>}
+      {item.status === "processing" && item.delay_reason === "delivery_unknown" && (
+        <div className="flex flex-wrap gap-2">
+          <button className="btn-secondary" disabled={action.isPending} onClick={() => action.mutate("confirm_sent")}>
+            Conferi: a mensagem chegou
+          </button>
+          <button className="btn-secondary" disabled={action.isPending} onClick={() => action.mutate("confirm_not_sent")}>
+            Conferi: a mensagem não chegou
+          </button>
+        </div>
+      )}
       <p className="muted text-sm">
         Bot: {item.bot_name}
         {item.scheduled_for &&

@@ -1,6 +1,6 @@
+import unittest
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
-import unittest
 
 from app.services.publication_planning import PublicationPolicy
 from app.services.queue_diagnostics import diagnose

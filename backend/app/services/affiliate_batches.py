@@ -25,12 +25,12 @@ MAX_LINKS_PER_BATCH = 30
 MAX_SELECTION_ITEMS = 500
 
 
-def validate_link(value: str) -> str:
+def validate_link(value: str, marketplace: str = "mercado_livre") -> str:
     value = value.strip()
     try:
         url = urlparse(value)
         host = (url.hostname or "").lower()
-        domains = ("mercadolivre.com.br", "mercadolivre.com", "meli.la")
+        domains = ("aliexpress.com",) if marketplace == "aliexpress" else ("mercadolivre.com.br", "mercadolivre.com", "meli.la")
         valid_host = any(host == domain or host.endswith("." + domain) for domain in domains)
         if (
             url.scheme != "https"
@@ -38,12 +38,16 @@ def validate_link(value: str) -> str:
             or url.username
             or url.password
             or url.port not in (None, 443)
-            or any(c.isspace() for c in value)
-            or len(value) > 2048
+            or any(c.isspace() or ord(c) < 32 for c in value)
+            # Affiliate platforms legitimately add long signed/query parameters.
+            # Store the URL as data (the database column is Text), while keeping
+            # a bounded request size for abuse resistance.
+            or len(value) > 8192
         ):
             raise ValueError
     except ValueError as exc:
-        raise HTTPException(422, "Use uma URL HTTPS válida do Mercado Livre por linha.") from exc
+        label = "AliExpress" if marketplace == "aliexpress" else "Mercado Livre"
+        raise HTTPException(422, f"Use uma URL HTTPS válida do {label} por linha.") from exc
     return value
 
 
@@ -58,11 +62,12 @@ def parse_links(value: str, expected: int) -> list[str]:
     return [validate_link(line) for line in lines]
 
 
-def candidate_snapshot(candidate: ProductCandidate) -> dict:
+def candidate_snapshot(candidate: ProductCandidate, marketplace: str = "mercado_livre") -> dict:
     return {
+        "marketplace": marketplace,
         "external_id": candidate.external_id,
         "title": candidate.title,
-        "product_url": validate_link(candidate.product_url),
+        "product_url": validate_link(candidate.product_url, marketplace),
         "image_url": candidate.image_url,
         "price": str(candidate.current_price),
         "original_price": str(candidate.original_price)
@@ -144,7 +149,7 @@ async def freeze_selection(session: AsyncSession, selection: AffiliateSelection,
 
 
 async def process_batch(
-    session: AsyncSession, batch_id, user_id, value: str, overwrite_ids: list
+    session: AsyncSession, batch_id, user_id, value: str, overwrite_ids: list, *, marketplace="mercado_livre", confirmed_order=False
 ) -> AffiliateBatch:
     # Lock the parent first for a consistent lock order across every batch in a selection.
     batch = await session.scalar(
@@ -160,9 +165,16 @@ async def process_batch(
     items = sorted(
         (item for item in items if item.batch_id == batch.id), key=lambda item: item.batch_position
     )
-    if not items or len(items) > MAX_LINKS_PER_BATCH:
+    if any(item.snapshot.get("marketplace", "mercado_livre") != marketplace for item in items):
+        raise HTTPException(409, "O lote pertence a outro marketplace.")
+    limit = 150 if marketplace == "aliexpress" else MAX_LINKS_PER_BATCH
+    if not items or len(items) > limit:
         raise HTTPException(409, "Composição do lote inválida.")
-    links = parse_links(value, len(items))
+    if marketplace == "aliexpress":
+        from app.services.aliexpress_captures import parse_returned_links
+        links = parse_returned_links(value, [item.snapshot["product_url"] for item in items], confirmed_order=confirmed_order)
+    else:
+        links = parse_links(value, len(items))
     digest = hashlib.sha256("\n".join(links).encode()).hexdigest()
     if batch.status == "completed":
         if batch.input_digest != digest:
@@ -182,7 +194,7 @@ async def process_batch(
         )
     ).all()
     by_id = {candidate.id: candidate for candidate in candidates}
-    if len(by_id) != len(items):
+    if len(by_id) != len(items) or any(c.marketplace != marketplace for c in candidates):
         raise HTTPException(409, "Um produto do lote não está mais disponível.")
     confirmed = set(overwrite_ids)
     conflicts = [
@@ -207,7 +219,7 @@ async def process_batch(
     for item in sorted(items, key=lambda item: item.snapshot["external_id"]):
         snap = item.snapshot
         values = dict(
-            marketplace="mercado_livre",
+            marketplace=marketplace,
             external_id=snap["external_id"],
             title=snap["title"],
             product_url=snap["product_url"],
@@ -225,7 +237,7 @@ async def process_batch(
         )
         products[item.id] = await session.scalar(
             select(Product).where(
-                Product.marketplace == "mercado_livre", Product.external_id == snap["external_id"]
+                Product.marketplace == marketplace, Product.external_id == snap["external_id"]
             )
         )
     for item, link in zip(items, links, strict=True):

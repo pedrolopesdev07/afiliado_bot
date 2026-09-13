@@ -221,7 +221,9 @@ async def selections(
     rows = (
         await session.scalars(
             select(AffiliateSelection)
-            .where(AffiliateSelection.user_id == user.id)
+            .where(AffiliateSelection.user_id == user.id, ~AffiliateSelection.id.in_(
+                select(AffiliateSelectionItem.selection_id).join(ProductCandidate, ProductCandidate.id == AffiliateSelectionItem.candidate_id).where(ProductCandidate.marketplace == "aliexpress")
+            ))
             .order_by(AffiliateSelection.created_at.desc())
             .limit(100)
         )

@@ -19,7 +19,7 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 let ws;
 const server = createServer(async (req, res) => {
   const filename = new URL(req.url, "http://localhost").pathname.slice(1) || "popup.html";
-  if (!["popup.html", "popup.css", "popup.js", "collector.js"].includes(filename)) { res.writeHead(404).end(); return; }
+  if (!["popup.html", "popup.css", "popup.js", "collector.js", "aliexpress-collector.js", "csv.js"].includes(filename)) { res.writeHead(404).end(); return; }
   res.setHeader("Content-Type", filename.endsWith("js") ? "text/javascript" : filename.endsWith("css") ? "text/css" : "text/html");
   res.end(await readFile(join(root, filename)));
 });
@@ -89,11 +89,11 @@ try {
   const base = `http://127.0.0.1:${server.address().port}`;
   const many = { source_url: products.source_url, items: Array.from({ length: 35 }, (_, i) => ({ ...products.items[0], title: `Produto ${i}`, product_url: `https://produto.mercadolivre.com.br/MLB-${1000 + i}-produto` })) };
   await command("Page.addScriptToEvaluateOnNewDocument", { source: `
-    window.testState = { stored: {}, created: [], copied: "" };
+    window.testState = { stored: {}, created: [], copied: "", capture: ${JSON.stringify(many)} };
     window.chrome = {
       storage: { local: { get: async () => testState.stored, set: async (data) => Object.assign(testState.stored, data) } },
       tabs: { query: async () => [{ id: 1 }], create: async (data) => testState.created.push(data) },
-      scripting: { executeScript: async () => [{ result: ${JSON.stringify(many)} }] },
+      scripting: { executeScript: async () => [{ result: testState.capture }] },
     };
     Object.defineProperty(navigator, "clipboard", { value: { writeText: async (text) => { testState.copied = text; } } });
   ` });
@@ -119,6 +119,52 @@ try {
   assert.equal(transferred.items[0].title, "Produto 0");
   assert.equal(await evaluate(`testState.stored.draft.items.length`), 35);
   console.log("PASS: popup selection limit, persisted capture, clipboard order, transfer to system");
+
+  const aliSource = (await readFile(join(root, "aliexpress-collector.js"), "utf8")).replace("export function", "function");
+  const csvSource = (await readFile(join(root, "csv.js"), "utf8")).replace("export function", "function");
+  const aliCapture = { source_url: "https://pt.aliexpress.com/w/fones.html", items: Array.from({length: 160}, (_, i) => ({title: `Ali ${i}`, product_url: `https://www.aliexpress.com/item/${1000 + i}.html`, price: null, image_url: ""})) };
+  await evaluate(`testState.capture = ${JSON.stringify(aliCapture)}; document.getElementById("capture").click()`);
+  await until(`document.querySelectorAll(".product").length === 160 && !document.getElementById("capture").disabled`);
+  assert.equal(await evaluate(`document.querySelectorAll("input[type=checkbox]:checked").length`), 150);
+  await evaluate(`document.querySelectorAll("input[type=checkbox]")[150].click()`);
+  assert.equal(await evaluate(`document.querySelectorAll("input[type=checkbox]:checked").length`), 150);
+  assert.equal(await evaluate(`document.getElementById("csv").hidden`), false);
+  await evaluate(`window.exportedBlob = null; URL.createObjectURL = blob => { window.exportedBlob = blob; return "blob:test"; }; HTMLAnchorElement.prototype.click = function() {}; document.getElementById("csv").click()`);
+  await until(`window.exportedBlob !== null && !document.getElementById("capture").disabled`);
+  const csv = await evaluate(`window.exportedBlob.text()`);
+  assert.equal(csv.trim().split("\r\n").length, 150);
+  assert.ok(csv.includes('"https://www.aliexpress.com/item/1000.html"'));
+  await evaluate(`document.getElementById("send").click()`);
+  await until(`testState.created.length === 2`);
+  const aliTransfer = new URL(await evaluate(`testState.created[1].url`));
+  assert.equal(aliTransfer.pathname, "/aliexpress/capturas");
+  assert.equal(JSON.parse(decodeURIComponent(aliTransfer.hash.slice(1))).items.length, 150);
+  await evaluate(`document.getElementById("next").click()`);
+  await until(`document.querySelectorAll("input[type=checkbox]:checked").length === 10 && !document.getElementById("capture").disabled`);
+  await evaluate(`document.getElementById("csv").click()`);
+  await until(`!document.getElementById("capture").disabled`);
+  const nextCsv = await evaluate(`window.exportedBlob.text()`);
+  assert.equal(nextCsv.trim().split("\r\n").length, 10);
+  assert.ok(nextCsv.includes("/item/1150.html"));
+  await evaluate(`testState.capture = ${JSON.stringify(many)}; document.getElementById("capture").click()`);
+  await until(`document.querySelectorAll(".product").length === 35 && !document.getElementById("capture").disabled`);
+  assert.equal(await evaluate(`testState.stored.savedDrafts.aliexpress.draft.items.length`), 160);
+  assert.equal(await evaluate(`document.querySelectorAll("input[type=checkbox]:checked").length`), 30);
+  console.log("PASS: AliExpress 150-row CSV download, selection cap, transfer, separate marketplace drafts");
+
+  const aliFixture = `<main><a href="https://pt.aliexpress.com/item/10001.html?spm=x"><h3>Fone</h3><img alt="Fone" data-src="https://ae01.alicdn.com/a.jpg"><div class="price--current">R$ 123,45</div></a>
+  <a href="https://www.aliexpress.com/item/10001.html">Repetido</a>
+  <a href="https://aliexpress.com/item/10002.html"><h3>Outro</h3><div class="price--current">US $9.99</div></a>
+  <a href="https://aliexpress.com.evil.test/item/999.html">Falso</a>
+  <div hidden><a href="https://aliexpress.com/item/10003.html">Oculto</a></div></main>`;
+  await command("Page.setDocumentContent", {frameId: tree.frameTree.frame.id, html: aliFixture});
+  const aliProducts = await evaluate(`(() => {const location = new URL("https://pt.aliexpress.com/w/fones.html"); ${aliSource}; return collectAliExpressProducts();})()`);
+  assert.equal(aliProducts.items.length, 2);
+  assert.equal(aliProducts.items[0].product_url, "https://www.aliexpress.com/item/10001.html");
+  assert.equal(aliProducts.items[0].price, "123.45");
+  assert.equal(aliProducts.items[1].price, null);
+  assert.equal(await evaluate(`(() => {${csvSource}; try {linksCsv(Array(151).fill("https://aliexpress.com/item/1.html")); return false;} catch {return true;}})()`), true);
+  console.log("PASS: AliExpress DOM deduplication, hidden/foreign links, BRL prices, CSV 151-row rejection");
   await command("Browser.close").catch(() => {});
 } finally {
   ws?.close(); server.close(); browser.kill();

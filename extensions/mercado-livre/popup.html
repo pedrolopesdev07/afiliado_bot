@@ -2,14 +2,14 @@
 <html lang="pt-BR">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OfertaBot</title><link rel="stylesheet" href="popup.css"></head>
 <body>
-  <header><span>OFERTABOT</span><h1>Capture seus próximos achados</h1><p>Selecione até 30 produtos da página aberta.</p></header>
+  <header><span>OFERTABOT</span><h1>Capture seus próximos achados</h1><p id="intro">Mercado Livre: 30 produtos. AliExpress: 150 links por CSV.</p></header>
   <label>Endereço do seu sistema<input id="system-url" type="url" placeholder="http://localhost:3000"></label>
   <label>Nome do lote<input id="name" maxlength="150" placeholder="Achados do dia"></label>
   <button id="capture" class="primary">Capturar página atual</button>
   <p id="message" role="status" aria-live="polite"></p>
-  <div class="toolbar"><strong id="count">0 selecionados</strong><button id="select" type="button">Selecionar primeiros 30</button><button id="clear" type="button">Limpar</button></div>
+  <div class="toolbar"><strong id="count">0 selecionados</strong><button id="select" type="button">Selecionar primeiros 30</button><button id="next" type="button" hidden>Próximos 150</button><button id="clear" type="button">Limpar</button></div>
   <div id="products"></div>
-  <footer><button id="copy" disabled>Copiar links</button><button id="send" class="primary" disabled>Abrir lote no sistema</button></footer>
+  <div id="csv-options" hidden><label>Cabeçalho do modelo CSV (opcional)<input id="csv-header" maxlength="150" placeholder="Deixe vazio para exportar somente links"></label></div><footer><button id="csv" hidden disabled>Exportar CSV AliExpress</button><button id="copy" disabled>Copiar links</button><button id="send" class="primary" disabled>Abrir lote no sistema</button></footer>
   <p class="hint">A captura fica salva neste navegador. Role a página e capture novamente para incluir mais produtos carregados. Confira preços e condições no sistema.</p>
   <script type="module" src="popup.js"></script>
 </body></html>

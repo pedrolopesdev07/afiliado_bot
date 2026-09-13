@@ -20,8 +20,8 @@ from app.db.base import (
     Product,
     ProductCandidate,
     Publication,
-    PublicationStatus,
     PublicationQueue,
+    PublicationStatus,
     QueueStatus,
     TelegramBot,
     TelegramDestination,
@@ -30,7 +30,12 @@ from app.db.base import (
 from app.db.session import get_session
 from app.schemas import CandidateOut
 from app.services.automation import process_publication_queue
-from app.services.publication_planning import PublicationPlan, PublicationPolicy, resolve_plan, validate_rhythm_profiles
+from app.services.publication_planning import (
+    PublicationPlan,
+    PublicationPolicy,
+    resolve_plan,
+    validate_rhythm_profiles,
+)
 from app.services.queue_diagnostics import diagnose
 
 router = APIRouter(prefix="/automation", tags=["Central de ofertas"])
@@ -52,7 +57,7 @@ class QueueEdit(BaseModel):
 
 
 class QueueAction(BaseModel):
-    action: Literal["cancel", "retry", "send"]
+    action: Literal["cancel", "retry", "send", "confirm_sent", "confirm_not_sent"]
 
 
 class PublicationSettingsIn(SettingsIn):
@@ -289,6 +294,33 @@ async def edit_queue(queue_id: UUID, data: QueueEdit, user: User = Depends(curre
 async def queue_action(queue_id: UUID, data: QueueAction, user: User = Depends(current_user),
                        session: AsyncSession = Depends(get_session)):
     row = await owned_queue(session, queue_id, user.id)
+    if data.action in ("confirm_sent", "confirm_not_sent"):
+        now = datetime.now(UTC)
+        locked = row.locked_at.replace(tzinfo=UTC) if row.locked_at and row.locked_at.tzinfo is None else row.locked_at
+        if row.status != QueueStatus.processing or not locked or now < locked + timedelta(minutes=5):
+            raise HTTPException(409, "Aguarde cinco minutos desde o início do envio antes de confirmar o resultado.")
+        publication = await session.scalar(select(Publication).where(
+            Publication.offer_id == row.offer_id,
+            Publication.bot_id == row.bot_id,
+            Publication.destination_id == row.destination_id,
+            Publication.status == PublicationStatus.sending,
+        ).order_by(Publication.created_at.desc()).limit(1).with_for_update())
+        if not publication:
+            raise HTTPException(409, "A tentativa de envio não foi encontrada. Atualize a fila.")
+        if data.action == "confirm_sent":
+            publication.status, publication.sent_at = PublicationStatus.sent, now
+            publication.error_message = "Recebimento confirmado manualmente no canal."
+            row.status, row.last_error = QueueStatus.completed, None
+            candidate = await session.get(ProductCandidate, row.candidate_id) if row.candidate_id else None
+            if candidate:
+                candidate.status = CandidateStatus.published
+        else:
+            publication.status = PublicationStatus.failed
+            publication.error_message = "Usuário conferiu o canal e confirmou que a mensagem não chegou."
+            row.status, row.last_error = QueueStatus.failed, publication.error_message
+        row.locked_at = None
+        await session.commit()
+        return {"sent": 0}
     if row.status in (QueueStatus.processing, QueueStatus.completed):
         raise HTTPException(409, "Este envio está em andamento ou já terminou.")
     if data.action == "cancel":

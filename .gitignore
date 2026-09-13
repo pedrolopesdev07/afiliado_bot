@@ -4,8 +4,8 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 .venv/
+.test-deps/
 node_modules/
 .next/
 coverage/
 *.pyc
-

@@ -3,8 +3,10 @@
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import ClassVar
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
@@ -94,13 +96,14 @@ class CapturedProduct(BaseModel):
 
 
 class CaptureFields(BaseModel):
+    identity: ClassVar[Callable] = staticmethod(product_identity)
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     name: str = Field(min_length=1, max_length=150)
     items: list[CapturedProduct] = Field(min_length=1, max_length=MAX_LINKS_PER_BATCH)
 
     @model_validator(mode="after")
     def unique_products(self):
-        identities = [product_identity(row.product_url)[0] for row in self.items]
+        identities = [self.identity(row.product_url)[0] for row in self.items]
         if len(set(identities)) != len(identities):
             raise ValueError("Há produtos repetidos no lote. Remova as duplicatas.")
         return self
@@ -120,10 +123,10 @@ class CaptureUpdate(CaptureFields):
     version: int = Field(ge=1)
 
 
-async def owned_capture(session, capture_id, user_id, *, lock=False):
-    query = select(MercadoLivreCapture).where(
-        MercadoLivreCapture.id == capture_id,
-        MercadoLivreCapture.user_id == user_id,
+async def owned_capture(session, capture_id, user_id, *, lock=False, model=MercadoLivreCapture):
+    query = select(model).where(
+        model.id == capture_id,
+        model.user_id == user_id,
     )
     if lock:
         query = query.with_for_update()
@@ -133,12 +136,12 @@ async def owned_capture(session, capture_id, user_id, *, lock=False):
     return capture
 
 
-async def save_capture(session, user_id, data: CaptureIn):
+async def save_capture(session, user_id, data: CaptureIn, *, model=MercadoLivreCapture):
     digest = hashlib.sha256(
         json.dumps(data.model_dump(mode="json"), sort_keys=True).encode()
     ).hexdigest()
     await session.execute(
-        insert(MercadoLivreCapture)
+        insert(model)
         .values(
             user_id=user_id,
             capture_key=data.capture_key,
@@ -149,13 +152,13 @@ async def save_capture(session, user_id, data: CaptureIn):
             version=1,
         )
         .on_conflict_do_nothing(
-            index_elements=[MercadoLivreCapture.user_id, MercadoLivreCapture.capture_key]
+            index_elements=[model.user_id, model.capture_key]
         )
     )
     capture = await session.scalar(
-        select(MercadoLivreCapture).where(
-            MercadoLivreCapture.user_id == user_id,
-            MercadoLivreCapture.capture_key == data.capture_key,
+        select(model).where(
+            model.user_id == user_id,
+            model.capture_key == data.capture_key,
         )
     )
     if capture.input_digest != digest:
@@ -165,13 +168,14 @@ async def save_capture(session, user_id, data: CaptureIn):
     return capture
 
 
-async def prepare_capture(session, capture_id, user_id, version):
-    capture = await owned_capture(session, capture_id, user_id, lock=True)
+async def prepare_capture(session, capture_id, user_id, version, *, model=MercadoLivreCapture, fields=CaptureFields, marketplace="mercado_livre"):
+    capture = await owned_capture(session, capture_id, user_id, lock=True, model=model)
     if capture.selection_id:
         return capture.selection_id
     if capture.version != version:
         raise HTTPException(409, "O lote foi alterado em outra aba. Atualize a página.")
-    data = CaptureFields(name=capture.name, items=capture.items)
+    data = fields(name=capture.name, items=capture.items)
+    identity_for = fields.identity
     if any(row.price is None for row in data.items):
         raise HTTPException(
             422, "Complete e confira o preço de todos os produtos antes de preparar as ofertas."
@@ -186,8 +190,8 @@ async def prepare_capture(session, capture_id, user_id, version):
     # uses this capture's values even when the product exists from an earlier search.
     candidates = {}
     now = datetime.now(UTC)
-    for row in sorted(data.items, key=lambda item: product_identity(item.product_url)[0]):
-        identity = product_identity(row.product_url)[0]
+    for row in sorted(data.items, key=lambda item: identity_for(item.product_url)[0]):
+        identity = identity_for(row.product_url)[0]
         metadata = {
             "source": "browser_extension",
             "official_item": False,
@@ -200,7 +204,7 @@ async def prepare_capture(session, capture_id, user_id, version):
         }
         values = dict(
             user_id=user_id,
-            marketplace="mercado_livre",
+            marketplace=marketplace,
             external_id=identity,
             title=row.title,
             product_url=row.product_url,
@@ -226,15 +230,15 @@ async def prepare_capture(session, capture_id, user_id, version):
         candidate = await session.scalar(
             select(ProductCandidate).where(
                 ProductCandidate.user_id == user_id,
-                ProductCandidate.marketplace == "mercado_livre",
+                ProductCandidate.marketplace == marketplace,
                 ProductCandidate.external_id == identity,
             )
         )
         # No need to overwrite a shared candidate to create a snapshot of the reviewed capture.
-        snapshot = candidate_snapshot(ProductCandidate(**values))
+        snapshot = candidate_snapshot(ProductCandidate(**values), marketplace=marketplace)
         candidates[identity] = (candidate.id, snapshot)
     for index, row in enumerate(data.items, 1):
-        candidate_id, snapshot = candidates[product_identity(row.product_url)[0]]
+        candidate_id, snapshot = candidates[identity_for(row.product_url)[0]]
         session.add(
             AffiliateSelectionItem(
                 selection_id=selection.id,
