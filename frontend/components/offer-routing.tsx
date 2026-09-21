@@ -8,11 +8,13 @@ import { DestinationPicker } from "@/components/destination-picker";
 export function OfferRouting({
   offerIds,
   disabled = false,
+  publicationOnly = false,
 }: {
   offerIds: string[];
   disabled?: boolean;
+  publicationOnly?: boolean;
 }) {
-  const [mode, setMode] = useState("review");
+  const [mode, setMode] = useState(publicationOnly ? "queue" : "review");
   const [destinations, setDestinations] = useState<string[]>([]);
   const [completed, setCompleted] = useState<string[]>([]);
   const qc = useQueryClient();
@@ -31,12 +33,12 @@ export function OfferRouting({
           `/automation/offers/${id}/review`,
           { method: "POST" },
         );
-        if (mode === "direct")
+        if (mode === "direct" || mode === "queue")
           await api(`/candidates/${candidate.id}/approve`, {
             method: "POST",
             body: JSON.stringify({
               destination_ids: destinations,
-              send_now: true,
+              send_now: mode === "direct",
             }),
           });
         setCompleted((ids) => [...ids, id]);
@@ -59,11 +61,12 @@ export function OfferRouting({
             route.reset();
           }}
         >
-          <option value="review">Enviar para fila de revisão</option>
+          {!publicationOnly && <option value="review">Enviar para fila de revisão</option>}
+          <option value="queue">Adicionar à fila de automação</option>
           <option value="direct">Postar diretamente nos grupos</option>
         </select>
       </label>
-      {mode === "direct" && (
+      {mode !== "review" && (
         <DestinationPicker
           destinations={groups.data ?? []}
           selected={destinations}
@@ -73,7 +76,9 @@ export function OfferRouting({
       <p className="muted text-sm">
         {mode === "review"
           ? "Confira e edite as ofertas na tela Automação antes de montar a fila de publicação."
-          : "As ofertas selecionadas serão aprovadas e enviadas agora para os grupos escolhidos."}
+          : mode === "queue"
+            ? "Os anúncios entram na fila compartilhada com as outras lojas e seguem os horários e limites da automação."
+            : "As ofertas selecionadas serão aprovadas e enviadas agora para os grupos escolhidos."}
       </p>
       <div className="flex flex-wrap gap-3">
         <button
@@ -83,7 +88,7 @@ export function OfferRouting({
             disabled ||
             route.isPending ||
             !pending.length ||
-            (mode === "direct" && !destinations.length)
+            (mode !== "review" && !destinations.length)
           }
           onClick={() => route.mutate()}
         >
@@ -91,7 +96,9 @@ export function OfferRouting({
             ? "Processando..."
             : mode === "review"
               ? `Enviar ${pending.length} para revisão`
-              : `Postar ${pending.length} nos grupos`}
+              : mode === "queue"
+                ? `Adicionar ${pending.length} à fila`
+                : `Enviar ${pending.length} agora`}
         </button>
         <Link href="/automation" className="btn-secondary">
           Abrir Automação

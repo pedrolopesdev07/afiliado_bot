@@ -175,6 +175,10 @@ async def prepare_capture(session, capture_id, user_id, version, *, model=Mercad
     if capture.version != version:
         raise HTTPException(409, "O lote foi alterado em outra aba. Atualize a página.")
     data = fields(name=capture.name, items=capture.items)
+    if marketplace == "aliexpress":
+        data.items = [row for row in data.items if not row.excluded and not row.affiliate_error]
+        if not data.items:
+            raise HTTPException(422, "Mantenha pelo menos um produto no lote.")
     identity_for = fields.identity
     if any(row.price is None for row in data.items):
         raise HTTPException(

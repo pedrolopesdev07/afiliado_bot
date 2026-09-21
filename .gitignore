@@ -9,3 +9,4 @@ node_modules/
 .next/
 coverage/
 *.pyc
+whatsapp-bridge/sessions/

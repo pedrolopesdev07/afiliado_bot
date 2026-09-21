@@ -102,7 +102,7 @@ try {
     for (let i = 0; i < 100; i++) { if (await evaluate(expression)) return; await delay(50); }
     throw new Error(`Timed out: ${expression}`);
   }
-  await until(`document.getElementById("system-url")?.value === "http://localhost:3000"`);
+  await until(`document.getElementById("heading")?.textContent === "Achados do Mercado Livre"`);
   await evaluate(`document.getElementById("capture").click()`);
   await until(`document.querySelectorAll(".product").length === 35 && !document.getElementById("capture").disabled`);
   assert.equal(await evaluate(`document.querySelectorAll("input[type=checkbox]:checked").length`), 30);
@@ -110,19 +110,15 @@ try {
   assert.equal(await evaluate(`document.querySelectorAll("input[type=checkbox]:checked").length`), 30);
   await evaluate(`document.getElementById("copy").click()`);
   await until(`testState.copied.split("\\n").length === 30`);
-  await evaluate(`document.getElementById("send").click()`);
-  await until(`testState.created.length === 1`);
-  const opened = new URL(await evaluate(`testState.created[0].url`));
-  const transferred = JSON.parse(decodeURIComponent(opened.hash.slice(1)));
-  assert.equal(opened.pathname, "/mercado-livre/capturas");
-  assert.equal(transferred.items.length, 30);
-  assert.equal(transferred.items[0].title, "Produto 0");
+  assert.equal(await evaluate(`document.getElementById("send")`), null);
   assert.equal(await evaluate(`testState.stored.draft.items.length`), 35);
-  console.log("PASS: popup selection limit, persisted capture, clipboard order, transfer to system");
+  console.log("PASS: popup selection limit, persisted capture, clipboard order, no system handoff");
 
   const aliSource = (await readFile(join(root, "aliexpress-collector.js"), "utf8")).replace("export function", "function");
-  const csvSource = (await readFile(join(root, "csv.js"), "utf8")).replace("export function", "function");
+  const csvSource = (await readFile(join(root, "csv.js"), "utf8")).replaceAll("export function", "function");
   const aliCapture = { source_url: "https://pt.aliexpress.com/w/fones.html", items: Array.from({length: 160}, (_, i) => ({title: `Ali ${i}`, product_url: `https://www.aliexpress.com/item/${1000 + i}.html`, price: null, image_url: ""})) };
+  await evaluate(`document.querySelector('[data-store="aliexpress"]').click()`);
+  await until(`document.body.dataset.market === "aliexpress" && !document.getElementById("capture").disabled`);
   await evaluate(`testState.capture = ${JSON.stringify(aliCapture)}; document.getElementById("capture").click()`);
   await until(`document.querySelectorAll(".product").length === 160 && !document.getElementById("capture").disabled`);
   assert.equal(await evaluate(`document.querySelectorAll("input[type=checkbox]:checked").length`), 150);
@@ -132,25 +128,23 @@ try {
   await evaluate(`window.exportedBlob = null; URL.createObjectURL = blob => { window.exportedBlob = blob; return "blob:test"; }; HTMLAnchorElement.prototype.click = function() {}; document.getElementById("csv").click()`);
   await until(`window.exportedBlob !== null && !document.getElementById("capture").disabled`);
   const csv = await evaluate(`window.exportedBlob.text()`);
-  assert.equal(csv.trim().split("\r\n").length, 150);
+  assert.equal(csv.trim().split("\r\n").length, 151);
   assert.ok(csv.includes('"https://www.aliexpress.com/item/1000.html"'));
-  await evaluate(`document.getElementById("send").click()`);
-  await until(`testState.created.length === 2`);
-  const aliTransfer = new URL(await evaluate(`testState.created[1].url`));
-  assert.equal(aliTransfer.pathname, "/aliexpress/capturas");
-  assert.equal(JSON.parse(decodeURIComponent(aliTransfer.hash.slice(1))).items.length, 150);
+  assert.ok(csv.includes('"product_url","title","image_url","price","currency"'));
   await evaluate(`document.getElementById("next").click()`);
   await until(`document.querySelectorAll("input[type=checkbox]:checked").length === 10 && !document.getElementById("capture").disabled`);
   await evaluate(`document.getElementById("csv").click()`);
   await until(`!document.getElementById("capture").disabled`);
   const nextCsv = await evaluate(`window.exportedBlob.text()`);
-  assert.equal(nextCsv.trim().split("\r\n").length, 10);
+  assert.equal(nextCsv.trim().split("\r\n").length, 11);
   assert.ok(nextCsv.includes("/item/1150.html"));
+  await evaluate(`document.querySelector('[data-store="mercado-livre"]').click()`);
+  await until(`document.body.dataset.market === "mercado-livre" && !document.getElementById("capture").disabled`);
   await evaluate(`testState.capture = ${JSON.stringify(many)}; document.getElementById("capture").click()`);
   await until(`document.querySelectorAll(".product").length === 35 && !document.getElementById("capture").disabled`);
   assert.equal(await evaluate(`testState.stored.savedDrafts.aliexpress.draft.items.length`), 160);
   assert.equal(await evaluate(`document.querySelectorAll("input[type=checkbox]:checked").length`), 30);
-  console.log("PASS: AliExpress 150-row CSV download, selection cap, transfer, separate marketplace drafts");
+  console.log("PASS: AliExpress 150-row CSV download, selection cap, explicit store switching, separate marketplace drafts");
 
   const aliFixture = `<main><a href="https://pt.aliexpress.com/item/10001.html?spm=x"><h3>Fone</h3><img alt="Fone" data-src="https://ae01.alicdn.com/a.jpg"><div class="price--current">R$ 123,45</div></a>
   <a href="https://www.aliexpress.com/item/10001.html">Repetido</a>

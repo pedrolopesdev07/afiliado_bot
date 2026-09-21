@@ -18,6 +18,11 @@ class Settings(BaseSettings):
     shopee_app_id: str = ""
     shopee_secret: str = ""
     shopee_api_url: str = "https://open-api.affiliate.shopee.com.br/graphql"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.8-flash"
+    gemini_timeout_seconds: int = 45
+    whatsapp_bridge_url: str = "http://whatsapp:3100"
+    whatsapp_bridge_token: str = ""
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @field_validator("database_url", mode="before")

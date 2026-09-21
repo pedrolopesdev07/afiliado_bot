@@ -28,6 +28,13 @@ O sistema já oferece cadastro manual, captura pela extensão do Mercado Livre, 
 
 Veja [arquitetura](docs/ARCHITECTURE.md) e [roadmap](docs/ROADMAP.md).
 
+## Assistente Gemini e WhatsApp
+
+O menu **Assistente IA** reúne chat contextual, estratégia e pesquisa de atualidades com fontes.
+**Sugerir com IA** está disponível na criação, revisão e fila de ofertas. **WhatsApp** permite
+conectar até quatro números por QR com Baileys, sincronizar grupos e distribuir publicações
+em uma fila independente. Veja [configuração, uso e limites](docs/ASSISTENTE_WHATSAPP.md).
+
 ## Mercado Livre pela extensão
 
 Capture produtos com a extensão, revise os lotes e insira os links gerados no

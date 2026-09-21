@@ -1,5 +1,23 @@
 # Arquitetura
 
+## Assistente e WhatsApp
+
+`LLMService` acessa Gemini por HTTPX e mantém a chave no backend. O contexto do assistente
+é montado por uma lista explícita de campos da conta autenticada: diagnósticos, contagens,
+histórico de conversa e dados operacionais WhatsApp. Não inclui credenciais. Pesquisa web
+é uma chamada separada que recebe apenas a pergunta; a resposta com fontes é combinada
+ao contexto em uma segunda chamada sem ferramentas de busca. O assistente não tem ferramentas
+de escrita ou publicação. Sugestões são aplicadas pelo usuário aos editores existentes.
+
+O serviço Node `whatsapp-bridge` mantém os sockets Baileys. A API interna exige um token
+compartilhado e não tem porta publicada no Compose. Sessões e reservas de tentativa ficam
+em arquivos criptografados com AES-256-GCM no volume `whatsapp_sessions`. A fila e o histórico
+WhatsApp usam tabelas próprias, criadas pela migração `0018`. O worker bloqueia a conta antes
+de avaliar limites e grava `processing` antes do envio. Resultado incerto exige conferência
+manual. O bridge não faz retry de mensagens; reconexão do socket não repete publicações.
+
+Veja [operação e limites](ASSISTENTE_WHATSAPP.md).
+
 O frontend Next.js usa App Router, TypeScript, Tailwind e TanStack Query. O cliente HTTP centralizado envia o cookie httpOnly e exibe estados vazios, carregamento e erro. O backend FastAPI mantém regras em serviços; SQLAlchemy async persiste UUIDs e snapshots monetários no PostgreSQL, com migrations Alembic.
 
 O fluxo central é `Product → Offer → Publication`. Product descreve o item; Offer congela preço, desconto e copy comercial; Publication registra cada tentativa concreta de envio para um destino. Assim, um produto pode ter muitas ofertas e cada oferta muitas publicações.

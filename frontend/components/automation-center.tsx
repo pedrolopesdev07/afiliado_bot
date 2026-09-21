@@ -1,4 +1,6 @@
 "use client";
+import {AssistantMarkdown} from "@/components/assistant-markdown";
+import {LLMSuggestions} from "@/components/llm-suggestions";
 
 import Link from "next/link";
 import { useEffect, useState, useRef } from "react";
@@ -251,7 +253,7 @@ function ReviewCard({
           As edições são salvas após 1 segundo de inatividade.
         </p>
         <p role="status" className="muted text-xs">{action.isPending ? "Salvando…" : dirty ? "Alterações não salvas" : "✓ Edição salva"}</p>
-        <p className="muted text-xs">Checklist: {draft.title.trim().length >= 5 ? "✓" : "○"} título (5 caracteres) · {Number(draft.current_price) > 0 ? "✓" : "○"} preço positivo · {/https?:\/\//.test(draft.affiliate_url) ? "✓" : "○"} link · {draft.message_text.trim().length >= 50 ? "✓" : "○"} mensagem (50–1024 caracteres) · {destinations.length ? "✓" : "○"} destino</p>
+        <LLMSuggestions identity={item.id} kind="candidates" onApply={text => setDraft({...draft, message_text: text})}/><p className="muted text-xs">Checklist: {draft.title.trim().length >= 5 ? "✓" : "○"} título (5 caracteres) · {Number(draft.current_price) > 0 ? "✓" : "○"} preço positivo · {/https?:\/\//.test(draft.affiliate_url) ? "✓" : "○"} link · {draft.message_text.trim().length >= 50 ? "✓" : "○"} mensagem (50–1024 caracteres) · {destinations.length ? "✓" : "○"} destino</p>
         <details className="rounded-xl border border-[var(--line)] p-3">
           <summary className="cursor-pointer font-semibold text-sm">
             Prioridade, agendamento e prazo desta oferta
@@ -335,6 +337,7 @@ function QueueCard({
   groups: GroupChoice[];
 }) {
   const [message, setMessage] = useState(item.message_text);
+  const explanation = useMutation({mutationFn: () => api<{answer: string}>(`/queue/${item.id}/diagnose`)});
 
   const [botId, setBotId] = useState(item.bot_id);
   const [destinationId, setDestinationId] = useState(item.destination_id);
@@ -383,6 +386,9 @@ function QueueCard({
         </span>
       </div>
       {item.delay_reason && <p className="rounded-lg border border-[var(--line)] p-2 text-sm">{delayLabels[item.delay_reason] ?? item.delay_reason}{item.eligible_at && ` · A partir de ${new Date(item.eligible_at).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" })}`}</p>}
+      <button type="button" className="btn-secondary" disabled={explanation.isPending} onClick={() => explanation.mutate()}>{explanation.isPending ? "Analisando..." : "Explicar com IA"}</button>
+      {explanation.error && <p role="alert" className="text-rose-500 text-sm">{explanation.error.message}</p>}
+      {explanation.data && <AssistantMarkdown className="text-sm rounded-xl border border-[var(--line)] p-3">{explanation.data.answer}</AssistantMarkdown>}
       {item.status === "processing" && item.delay_reason === "delivery_unknown" && (
         <div className="flex flex-wrap gap-2">
           <button className="btn-secondary" disabled={action.isPending} onClick={() => action.mutate("confirm_sent")}>
@@ -413,6 +419,7 @@ function QueueCard({
           value={message}
           onChange={(e) => setMessage(e.target.value)}
         />
+        {!locked && <LLMSuggestions identity={item.id} kind="queue" onApply={setMessage}/>}
         <p className="muted mt-2 text-xs">
           A edição da mensagem vale para todos os grupos desta oferta que ainda
           não receberam o envio.

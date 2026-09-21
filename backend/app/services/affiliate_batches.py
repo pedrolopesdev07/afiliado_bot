@@ -170,18 +170,22 @@ async def process_batch(
     limit = 150 if marketplace == "aliexpress" else MAX_LINKS_PER_BATCH
     if not items or len(items) > limit:
         raise HTTPException(409, "Composição do lote inválida.")
+    errors = {}
     if marketplace == "aliexpress":
         from app.services.aliexpress_captures import parse_returned_links
-        links = parse_returned_links(value, [item.snapshot["product_url"] for item in items], confirmed_order=confirmed_order)
+        links = parse_returned_links(value, [item.snapshot["product_url"] for item in items], confirmed_order=confirmed_order, errors=errors)
     else:
         links = parse_links(value, len(items))
-    digest = hashlib.sha256("\n".join(links).encode()).hexdigest()
+    digest = hashlib.sha256("\n".join(link or "" for link in links).encode()).hexdigest()
     if batch.status == "completed":
         if batch.input_digest != digest:
             raise HTTPException(
                 409, "Este lote já foi concluído com outros links. Crie uma nova seleção."
             )
         return batch
+    for item in items:
+        if marketplace == "aliexpress":
+            item.snapshot = {**item.snapshot, "affiliate_error": errors.get(item.snapshot["product_url"])}
     candidates = (
         await session.scalars(
             select(ProductCandidate)
@@ -196,6 +200,16 @@ async def process_batch(
     by_id = {candidate.id: candidate for candidate in candidates}
     if len(by_id) != len(items) or any(c.marketplace != marketplace for c in candidates):
         raise HTTPException(409, "Um produto do lote não está mais disponível.")
+    for item, link in zip(items, links, strict=True):
+        candidate = by_id[item.candidate_id]
+        # A pre-existing valid offer belongs to its own workflow. Only remove
+        # unlinked pending candidates created before the portal return arrived.
+        if not link and not candidate.affiliate_url and candidate.status == CandidateStatus.pending_review:
+            candidate.status = CandidateStatus.rejected
+            candidate.reviewed_at = datetime.now(UTC)
+    pairs = [(item, link) for item, link in zip(items, links, strict=True) if link]
+    items = [item for item, _ in pairs]
+    links = [link for _, link in pairs]
     confirmed = set(overwrite_ids)
     conflicts = [
         str(item.candidate_id)

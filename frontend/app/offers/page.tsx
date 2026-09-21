@@ -2,7 +2,7 @@ import Link from "next/link";
 import {ArrowRight, ClipboardCheck, Send, Sparkles, Zap} from "lucide-react";
 
 const services = [
-  {name: "AliExpress", href: "/aliexpress", image: "", color: "#ff474c", description: "Capture anúncios e converta até 150 links por CSV no portal de afiliados.", tools: [{label: "Capturas da extensão", icon: Sparkles}, {label: "CSV e links em lote", icon: Send}]},
+  {name: "AliExpress", href: "/aliexpress", image: "", color: "#ff474c", description: "Capture anúncios e converta até 150 links por CSV no portal de afiliados.", tools: [{label: "Capturas da extensão", icon: Sparkles}, {label: "An?ncios e fila de automa??o", icon: Send}]},
   {name: "Mercado Livre", href: "/mercado-livre", image: "/marketplaces/mercado-livre.png", color: "#ffe600", description: "Encontre produtos e organize seus links para publicar ofertas.", tools: [{label: "Minerador Mercado Livre", icon: Sparkles}, {label: "Links em lote", icon: Send}]},
   {name: "Shopee", href: "/shopee", image: "/marketplaces/shopee.svg", color: "#ee4d2d", description: "Busque ofertas e escolha entre enviar para revisão ou publicar nos grupos.", tools: [{label: "Minerador Shopee", icon: Sparkles}, {label: "Mineração recorrente", icon: Zap}]},
 ];

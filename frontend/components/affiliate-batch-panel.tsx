@@ -6,6 +6,7 @@ import {api, ApiError} from "@/lib/api";
 import {OfferRouting} from "@/components/offer-routing";
 import {CsvExport} from "@/components/aliexpress-csv-export";
 type Snapshot = {
+  affiliate_error?: string | null;
   title: string;
   external_id: string;
   product_url: string;
@@ -27,6 +28,7 @@ type Item = {
 };
 type Batch = { id: string; number: number; status: string; urls: string };
 export type Selection = {
+  import_errors?: {product_url: string; title: string; error: string}[];
   id: string;
   name: string;
   status: string;
@@ -210,7 +212,7 @@ export function BatchPanel({
         </h3>
         <span className={completed ? "status-ok text-sm" : "muted text-sm"}>
           {completed
-            ? `${items.length}/${items.length} links associados`
+            ? `${items.filter(item => item.offer_id).length}/${items.length} ofertas geradas`
             : copied
               ? "Aguardando links afiliados"
               : stateName[batch.status]}
@@ -317,12 +319,18 @@ export function BatchPanel({
       ) : (
         <div className="mt-5 grid gap-3">
           <p className="status-ok text-sm">
-            Ofertas prontas. Nenhuma publicação foi disparada ao processar este
+            {items.filter(item => item.offer_id).length} ofertas prontas. Nenhuma publicação foi disparada ao processar este
             lote.
           </p>
           <OfferRouting offerIds={items.flatMap(item => item.offer_id ? [item.offer_id] : [])}/>
-          {items.map((item) => (
+          {items.map((item) => item.offer_id ? (
             <ReadyOffer key={item.id} item={item} />
+          ) : (
+            <div key={item.id} className="status-warn rounded-xl border p-3 text-sm">
+              <a href={item.snapshot.product_url} target="_blank" rel="noreferrer" className="underline">{item.sequence}. {item.snapshot.title}</a>
+              <p>{item.snapshot.affiliate_error || "Nenhum link afiliado válido recebido."}</p>
+              <p>Bloqueado: não segue para revisão ou fila de publicação.</p>
+            </div>
           ))}
         </div>
       )}

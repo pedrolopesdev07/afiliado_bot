@@ -25,6 +25,8 @@ from app.services.aliexpress_captures import (
     CaptureFields,
     CaptureIn,
     CaptureUpdate,
+    parse_products_csv,
+    parse_returned_links,
 )
 from app.services.mercado_livre_captures import owned_capture, prepare_capture, save_capture
 
@@ -96,7 +98,11 @@ async def edit_capture(
             409, "Este lote já foi preparado ou alterado em outra aba. Atualize a página."
         )
     capture.name = data.name
-    capture.items = [row.model_dump(mode="json") for row in data.items]
+    previous = {row["product_url"]: row for row in capture.items}
+    capture.items = [
+        {**row.model_dump(mode="json"), "affiliate_error": previous.get(row.product_url, {}).get("affiliate_error")}
+        for row in data.items
+    ]
     capture.version += 1
     await session.commit()
     return capture_out(capture)
@@ -141,6 +147,53 @@ class LinksIn(BaseModel):
 
 class CaptureCsvIn(LinksIn):
     name: str = Field(min_length=1, max_length=150)
+    text: str = Field(default="", max_length=1_000_000)
+    version: int | None = Field(default=None, ge=1)
+
+
+class OriginalCsvIn(BaseModel):
+    capture_key: UUID
+    name: str = Field(min_length=1, max_length=150)
+    text: str = Field(min_length=1, max_length=1_000_000)
+
+
+@router.post("/csv-captures", status_code=201)
+async def import_original_csv(
+    data: OriginalCsvIn,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    items = parse_products_csv(data.text)
+    capture = await save_capture(session, user.id, CaptureIn(
+        capture_key=data.capture_key, name=data.name, source_url=items[0].product_url, items=items,
+    ), model=AliExpressCapture)
+    await session.commit()
+    return capture_out(capture)
+
+
+class PreviewCsvIn(LinksIn):
+    version: int = Field(ge=1)
+
+
+@router.post("/captures/{capture_id}/preview-csv")
+async def preview_capture_csv(
+    capture_id: UUID,
+    data: PreviewCsvIn,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Show associations before creating offers. This endpoint does not write."""
+    capture = await owned_capture(session, capture_id, user.id, model=AliExpressCapture)
+    if capture.selection_id or capture.version != data.version:
+        raise HTTPException(409, "Esta importação foi alterada. Reabra e confira os produtos novamente.")
+    errors = {}
+    originals = [row["product_url"] for row in capture.items]
+    links = parse_returned_links(data.text, originals, confirmed_order=data.confirmed_order, errors=errors)
+    return {
+        "version": capture.version,
+        "items": [{**row, "affiliate_url": link, "affiliate_error": errors.get(row["product_url"])}
+                  for row, link in zip(capture.items, links, strict=True)],
+    }
 
 
 @router.post("/captures/{capture_id}/import-csv")
@@ -157,7 +210,37 @@ async def import_capture_csv(
         )
         if capture.selection_id:
             selection = await ali_selection(session, capture.selection_id, user.id)
+            if selection.status == "completed":
+                return await ali_out(session, selection)
         else:
+            if data.version is not None and capture.version != data.version:
+                raise HTTPException(409, "Os produtos mudaram após a revisão. Confira os vínculos novamente.")
+            originals = [row["product_url"] for row in capture.items]
+            csv_text = data.text or "\n".join(
+                f'{row["product_url"]},{row.get("affiliate_url") or ""}'
+                for row in capture.items
+            )
+            errors = {}
+            links = parse_returned_links(csv_text, originals, confirmed_order=data.confirmed_order, errors=errors)
+            if not data.text:
+                errors.update({row["product_url"]: row["affiliate_error"] for row in capture.items if row.get("affiliate_error")})
+            capture.items = [
+                {**row, "affiliate_url": link, "affiliate_error": errors.get(row["product_url"])}
+                for row, link in zip(capture.items, links, strict=True)
+            ]
+            capture.name = data.name.strip()
+            capture.version += 1
+            active_items = [row for row in capture.items if not row.get("excluded") and not row.get("affiliate_error") and row.get("affiliate_url")]
+            if not active_items:
+                await session.commit()
+                return {"status": "no_valid_links", "capture_id": capture.id, "missing_prices": 0}
+            missing = sum(row.get("price") is None for row in active_items)
+            if missing:
+                await session.commit()
+                return {"status": "pending_review", "capture_id": capture.id, "missing_prices": missing}
+            data.text = "\n".join(
+                f'{row["product_url"]},{row["affiliate_url"]}' for row in active_items
+            )
             # The CSV is the event that creates the batch. Keep the name chosen
             # for this import in both the capture and immutable selection.
             capture.name = data.name.strip()
@@ -195,6 +278,13 @@ async def ali_selection(session, selection_id, user_id):
 
 async def ali_out(session, selection):
     result = await selection_out(session, selection)
+    captures = (await session.scalars(select(AliExpressCapture).where(
+        AliExpressCapture.selection_id == selection.id, AliExpressCapture.user_id == selection.user_id,
+    ))).all()
+    result["import_errors"] = [
+        {"product_url": row["product_url"], "title": row["title"], "error": row["affiliate_error"]}
+        for capture in captures for row in capture.items if row.get("affiliate_error")
+    ]
     result["max_links_per_batch"] = 150
     return result
 

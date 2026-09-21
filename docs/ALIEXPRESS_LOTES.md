@@ -1,63 +1,77 @@
-# AliExpress: extensão e CSV de afiliados
+﻿# AliExpress: fluxo guiado por arquivos CSV
 
-A extensão OfertaBot 1.1.0 atende Mercado Livre (30 produtos) e AliExpress
-(150 produtos por lote). O ZIP continua no endereço já utilizado pelo sistema:
-`frontend/public/extensions/ofertabot-mercado-livre.zip`.
+## Extensão 1.3.0
 
-## Atualização
+Escolha Mercado Livre ou AliExpress nos botões da extensão. Cada loja mantém sua
+seleção e nome de captura no navegador e tem uma apresentação própria.
+Não há mais botão "Abrir lote no sistema" em nenhuma loja.
 
-1. Atualize o backend e aplique `alembic upgrade head` na pasta `backend`.
-   A migração 0017 cria `aliexpress_captures`; o comando de inicialização do
-   backend no Docker Compose já aplica as migrações.
-2. Atualize o frontend. AliExpress aparece em **Gerenciar Ofertas**.
-3. Extraia novamente o ZIP e recarregue a extensão em `chrome://extensions`
-   ou `edge://extensions`. Para regenerar o ZIP: `python extensions/package_extension.py`.
+- Mercado Livre: captura da página, seleção de até 30 produtos e cópia dos links.
+- AliExpress: captura, seleção de até 150 produtos e um único CSV completo para o sistema.
+  É possível acumular até 500 produtos localmente e selecionar os próximos 150.
 
-## Uso
+## Fluxo do usuário
 
-1. Abra uma busca ou anúncio do AliExpress, role para carregar os anúncios e
-   clique em **Capturar página atual**. A extensão lê somente a página aberta
-   após o clique, sem navegar por produtos ou resolver desafios de acesso.
-2. Selecione até 150 produtos. Capturas do AliExpress acumulam até 500 anúncios
-   no navegador, eliminando duplicatas pelo ID do produto. Os rascunhos do
-   AliExpress e Mercado Livre ficam separados.
-3. Use **Exportar CSV AliExpress**. O arquivo contém uma coluna com URLs,
-   UTF-8, linhas CRLF e campos entre aspas. Por padrão não há cabeçalho; se o
-   modelo do portal tiver um, informe o nome no campo correspondente.
-4. No portal de afiliados AliExpress, use **Gerar Links (Batch)**, selecione
-   rastreamento e país, envie o CSV e gere o retorno. A extensão não gera nem
-   substitui links de afiliado por conta própria.
-5. Na extensão, use **Abrir lote no sistema**, salve a captura e confira título,
-   preço e condições. É possível salvar e exportar somente links, mas preparar
-   ofertas exige preencher os preços. Apenas preços explicitamente em reais
-   reconhecidos na página são sugeridos; outras moedas ficam sem preço.
-6. Clique em **Continuar para os links de afiliados** e importe o CSV retornado.
-   Com URL original e link de rastreamento, o sistema associa pelo ID do produto,
-   mesmo com linhas em outra ordem. CSVs separados por vírgula, ponto e vírgula
-   ou tabulação, com cabeçalho e BOM opcionais, são aceitos.
-7. Se o retorno tiver apenas uma coluna de links de rastreamento, confira a ordem
-   e marque a confirmação correspondente. Nesse modo a associação é posicional,
-   como no Mercado Livre. Linhas ausentes, falhas e duplicatas são rejeitadas.
-8. Processe os links para preparar as ofertas e mensagens. Publicar ou agendar
-   continua sendo uma ação separada no sistema.
-9. Para outro arquivo, volte à extensão e use **Próximos 150**. Exporte e salve
-   cada seleção como um lote independente antes de avançar.
+1. Capture os produtos no AliExpress e clique em **Baixar CSV de produtos**.
+2. Abra **Gerenciar Ofertas → AliExpress** e importe o arquivo.
+3. Confira nome, imagem e preço. Complete dados pendentes ou remova produtos.
+   Clique em **Confirmar produtos e continuar** para salvar a revisão.
+4. Baixe o CSV de links que o sistema prepara para o portal. O formato original
+   foi preservado: uma coluna de URLs, cabeçalho opcional, aspas e linhas CRLF.
+   Envie-o ao gerador Batch do portal AliExpress.
+5. Importe o CSV de retorno ou cole seu conteúdo. O formato mostrado pelo usuário,
+   `Original URL,Tracking ID,Tracking URL,Error Notes`, é aceito. A associação usa
+   o ID da URL original e suporta linhas reordenadas. Produtos com erro ou ausentes
+   são apresentados separadamente e não geram anúncios.
+6. Confira os vínculos, marque a confirmação e gere os anúncios.
+7. Selecione os canais e escolha **Adicionar à fila de automação** ou **Enviar agora**.
+   A fila é a mesma utilizada pelas demais lojas e segue as configurações existentes.
 
-O retorno reconhece links `https://s.click.aliexpress.com/e/...` e anúncios
-`/item/ID.html` ou `/i/ID.html`. Não há consulta externa para resolver o destino
-dos links de rastreamento. A validação evita trocas acidentais de linhas, mas
-não comprova a titularidade da afiliação nem o destino final do rastreamento.
+As importações salvas aparecem em uma seção recolhida ao final da tela. A rota antiga
+`/aliexpress/capturas` redireciona para a tela única, preservando o ID quando informado.
 
-## Compatibilidade e testes
+## Contrato do CSV da extensão
 
-A captura foi verificada com fixtures de página em Chromium. Os seletores podem
-precisar de ajustes quando o AliExpress alterar seu layout. O modelo CSV real
-do portal não foi fornecido; o cabeçalho é configurável e a aceitação do arquivo
-no portal deve ser conferida com o modelo disponível na conta.
+UTF-8 com BOM, vírgulas, campos entre aspas e cabeçalho:
 
-`backend/tests/test_aliexpress_captures.py` verifica limites, validação,
-associação de CSV fora de ordem, isolamento de conta/marketplace e o ciclo de
-150 produtos sem duplicação de ofertas nem publicação automática. O ciclo de
-banco usa SQLite; bloqueios concorrentes do PostgreSQL não são simulados.
-`node extensions/tests/browser.mjs` verifica os coletores, limites, exportação,
-rascunhos separados e transferência dos lotes.
+```csv
+product_url,title,image_url,price,currency
+https://www.aliexpress.com/item/100000.html,Fone Bluetooth,https://ae01.alicdn.com/test.jpg,12.90,BRL
+```
+
+Os dados vêm exclusivamente do arquivo; não é necessário abrir ou salvar uma captura
+antes da importação. Valores não capturados permanecem vazios para revisão. A moeda
+é BRL e o preço usa ponto decimal, sem símbolo monetário. Fórmulas de planilha em
+textos são neutralizadas na exportação. URLs e valores são validados na importação.
+
+Arquivos antigos com uma única coluna de links são rejeitados com orientação para
+exportar o CSV completo. Não é possível reconstruir imagem, título e preço apenas
+com esses links, sem outra fonte de dados.
+
+## Garantias e limites
+
+A prévia de vínculos não grava dados nem cria ofertas. A confirmação revalida o CSV
+contra a versão revisada da captura, rejeitando alterações feitas por outra aba.
+Repetir a geração já concluída devolve a seleção existente. Gerar anúncios não cria
+publicações; a escolha de encaminhamento é uma ação separada do usuário.
+
+O retorno com apenas links de rastreamento ainda exige confirmação explícita da
+ordem e correspondência com todos os produtos originais, inclusive os removidos.
+Prefira o retorno com Original URL, que dispensa associação por posição.
+
+A alteração do fluxo não comprova compatibilidade com todos os layouts atuais do
+AliExpress. Dados que o coletor não reconhece continuam exigindo revisão. Nenhuma
+consulta externa é feita para resolver o destino final ou validar titularidade dos
+links de rastreamento.
+
+## Atualização e verificação
+
+- Recriar ZIP: `python extensions/package_extension.py`.
+- Extrair o novo ZIP e recarregar a extensão em `chrome://extensions` ou `edge://extensions`.
+- Atualizar frontend e backend juntos; esta mudança não adiciona migrações de banco.
+- Backend: `python -m pytest tests/test_aliexpress_captures.py -q`.
+- Frontend: `npm.cmd test` e `npm.cmd run build`.
+
+Os testes usam dados sintéticos e SQLite, incluindo importação sem capturas prévias,
+retorno reordenado, prévia sem efeitos, isolamento de conta, versão obsoleta e geração
+idempotente. Bloqueios concorrentes do PostgreSQL não são simulados por SQLite.

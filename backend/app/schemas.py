@@ -278,7 +278,7 @@ class MarketplaceCategoryOut(ORMModel):
 
 
 class CandidateCreate(BaseModel):
-    marketplace: str = Field(pattern="^(mercado_livre|shopee|manual)$")
+    marketplace: str = Field(pattern="^(mercado_livre|shopee|aliexpress|manual)$")
     external_id: str = Field(min_length=1, max_length=150)
     title: str = Field(min_length=2, max_length=500)
     product_url: str

@@ -13,7 +13,7 @@ export function OfferNavigation() {
   if (!isOfferPath(path) || path === "/offers") return null;
   const aliExpress = path.startsWith("/aliexpress");
   const mercadoLivre = path.startsWith("/mercado-livre");
-  const tabs = aliExpress ? [{href: "/aliexpress", label: "Links em lote", icon: Send}, {href: "/aliexpress/capturas", label: "Capturas", icon: Sparkles}] : mercadoLivre ? [
+  const tabs = aliExpress ? [] : mercadoLivre ? [
     {href: "/mercado-livre", label: "Minerador Mercado Livre", icon: Sparkles},
     {href: "/mercado-livre/links", label: "Links em lote", icon: Send},
   ] : [
@@ -26,12 +26,12 @@ export function OfferNavigation() {
     <div className="flex flex-wrap items-center gap-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-4">
       {!aliExpress && <img src={mercadoLivre ? "/marketplaces/mercado-livre.png" : "/marketplaces/shopee.svg"} alt="" className={mercadoLivre ? "h-12 w-20 shrink-0 rounded-xl object-cover" : "h-12 w-12 shrink-0 rounded-xl object-contain"}/>}
       <span className="font-bold">{aliExpress ? "AliExpress" : mercadoLivre ? "Mercado Livre" : "Shopee"}</span>
-      <nav aria-label="Ferramentas do serviço" className="flex w-full flex-wrap gap-2 lg:ml-auto lg:w-auto">
+      {!aliExpress && <nav aria-label="Ferramentas do serviço" className="flex w-full flex-wrap gap-2 lg:ml-auto lg:w-auto">
         {tabs.map(({href, label, icon: Icon}) => {
           const active = path === href || (href === "/mercado-livre" && path.startsWith("/mercado-livre/capturas"));
           return <Link key={href} href={href} aria-current={active ? "page" : undefined} className={active ? "btn" : "btn-secondary"}><Icon size={16}/>{label}</Link>;
         })}
-      </nav>
+      </nav>}
     </div>
   </div>;
 }

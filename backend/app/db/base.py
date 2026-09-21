@@ -104,6 +104,70 @@ def pk():
     return mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
 
 
+class AssistantMessage(Base, TimestampMixin):
+    __tablename__ = "assistant_messages"
+    id: Mapped[uuid.UUID] = pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    role: Mapped[str] = mapped_column(String(20))
+    content: Mapped[str] = mapped_column(Text)
+    sources: Mapped[list] = mapped_column(JSONB, default=list)
+
+
+class WhatsAppAccount(Base, TimestampMixin):
+    __tablename__ = "whatsapp_accounts"
+    id: Mapped[uuid.UUID] = pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    nickname: Mapped[str] = mapped_column(String(100))
+    phone_number: Mapped[str | None] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(30), default="disconnected")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    daily_limit: Mapped[int] = mapped_column(Integer, default=50)
+    hourly_limit: Mapped[int] = mapped_column(Integer, default=10)
+    min_interval_seconds: Mapped[int] = mapped_column(Integer, default=300)
+    start_hour: Mapped[int] = mapped_column(Integer, default=9)
+    end_hour: Mapped[int] = mapped_column(Integer, default=22)
+    restricted_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class WhatsAppEvent(Base, TimestampMixin):
+    __tablename__ = "whatsapp_events"
+    id: Mapped[uuid.UUID] = pk()
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("whatsapp_accounts.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(40))
+    detail: Mapped[str] = mapped_column(String(500))
+
+
+class WhatsAppDestination(Base, TimestampMixin):
+    __tablename__ = "whatsapp_destinations"
+    __table_args__ = (UniqueConstraint("account_id", "group_id"),)
+    id: Mapped[uuid.UUID] = pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("whatsapp_accounts.id"))
+    group_id: Mapped[str] = mapped_column(String(100))
+    name: Mapped[str] = mapped_column(String(200))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class WhatsAppPublication(Base, TimestampMixin):
+    __tablename__ = "whatsapp_publications"
+    __table_args__ = (UniqueConstraint("user_id", "request_key", "group_id"),)
+    id: Mapped[uuid.UUID] = pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("whatsapp_accounts.id"), index=True)
+    destination_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("whatsapp_destinations.id"))
+    offer_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("offers.id"))
+    group_id: Mapped[str] = mapped_column(String(100))
+    request_key: Mapped[str] = mapped_column(String(36))
+    text: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
+    scheduled_for: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    message_id: Mapped[str | None] = mapped_column(String(150))
+    error: Mapped[str | None] = mapped_column(String(500))
+
+
 class User(Base, TimestampMixin):
     __tablename__ = "users"
     id: Mapped[uuid.UUID] = pk()

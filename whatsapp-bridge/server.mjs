@@ -1,0 +1,136 @@
+import http from "node:http";
+import {timingSafeEqual} from "node:crypto";
+import {readdir} from "node:fs/promises";
+import {resolve} from "node:path";
+import baileys, {BufferJSON, DisconnectReason, fetchLatestBaileysVersion, initAuthCreds, proto} from "@whiskeysockets/baileys";
+import pino from "pino";
+import QRCode from "qrcode";
+import {encryptedStore} from "./storage.mjs";
+
+const makeWASocket = typeof baileys === "function" ? baileys : baileys.default;
+const token = process.env.WHATSAPP_BRIDGE_TOKEN;
+if (!token || token.length < 32) throw new Error("Configure WHATSAPP_BRIDGE_TOKEN (at least 32 characters)");
+const root = resolve(process.env.WHATSAPP_SESSION_PATH || "sessions");
+const store = encryptedStore(root, process.env.WHATSAPP_SESSION_ENCRYPTION_KEY, BufferJSON.replacer, BufferJSON.reviver);
+const sessions = new Map(), starting = new Map();
+const logger = pino({level: "silent"}); // Baileys events can contain sensitive session material.
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const version = await fetchLatestBaileysVersion({timeout: 15000}).then(v => v.version).catch(() => undefined);
+const view = s => ({status: s?.status || "disconnected", qr: s?.qr || null, phone: s?.phone || null,
+                   connection_error_code: s?.errorCode || null});
+
+async function open(id, explicit = false) {
+  if (starting.has(id)) return starting.get(id);
+  const task = create(id, explicit);
+  starting.set(id, task);
+  try { return await task; } finally { starting.delete(id); }
+}
+async function create(id, explicit) {
+  const previous = sessions.get(id);
+  if (previous && ["connected", "connecting", "qr"].includes(previous.status)) return previous;
+  let data = await store.read(id);
+  if (data?.disabled && !explicit) return null;
+  if (!data || data.disabled) data = {creds: initAuthCreds(), keys: {}};
+  const persist = () => store.write(id, data);
+  const auth = {creds: data.creds, keys: {
+    get: async (type, ids) => Object.fromEntries(ids.map(key => {
+      let value = data.keys[`${type}:${key}`];
+      if (value && type === "app-state-sync-key") value = proto.Message.AppStateSyncKeyData.fromObject(value);
+      return [key, value];
+    })),
+    set: async changes => {
+      for (const [type, values] of Object.entries(changes)) for (const [key, value] of Object.entries(values)) {
+        if (value == null) delete data.keys[`${type}:${key}`]; else data.keys[`${type}:${key}`] = value;
+      }
+      await persist();
+    },
+  }};
+  const state = {status: "connecting", qr: null, phone: null, stopped: false, busy: false,
+                 attempts: await store.read(`${id}-attempts`) || {}};
+  sessions.set(id, state);
+  const socket = makeWASocket({auth, logger, ...(version ? {version} : {}), printQRInTerminal: false, markOnlineOnConnect: false,
+    syncFullHistory: false, shouldSyncHistoryMessage: () => false});
+  state.socket = socket;
+  socket.ev.on("creds.update", () => { persist().catch(() => { state.status = "disconnected"; socket.end(undefined); }); });
+  socket.ev.on("connection.update", update => {
+    void (async () => {
+      if (sessions.get(id) !== state || state.stopped) return;
+      if (update.qr) { state.status = "qr"; state.qr = await QRCode.toDataURL(update.qr); }
+      if (update.connection === "open") {
+        state.status = "connected"; state.qr = null;
+        state.phone = socket.user?.id?.split(":")[0]?.split("@")[0] || null;
+      }
+      if (update.connection === "close") {
+        state.qr = null;
+        const loggedOut = update.lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut;
+        state.errorCode = update.lastDisconnect?.error?.output?.statusCode || null;
+        state.status = loggedOut ? "logged_out" : "disconnected";
+        if (loggedOut) { data = {disabled: true}; await persist(); }
+        else if (!state.stopped) setTimeout(() => { if (!state.stopped) open(id).catch(() => {}); }, 5000);
+      }
+    })().catch(() => { state.status = "disconnected"; });
+  });
+  return state;
+}
+
+async function body(req) {
+  const chunks = []; let size = 0;
+  for await (const c of req) { size += c.length; if (size > 16384) throw new Error("Body too large"); chunks.push(c); }
+  return JSON.parse(Buffer.concat(chunks).toString() || "{}");
+}
+function authorized(req) {
+  const actual = Buffer.from(req.headers.authorization || ""), expected = Buffer.from(`Bearer ${token}`);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+function reply(res, code, data) {
+  res.writeHead(code, {"Content-Type": "application/json", "Cache-Control": "no-store"}); res.end(JSON.stringify(data));
+}
+
+const server = http.createServer(async (req, res) => {
+  if (!authorized(req)) return reply(res, 401, {error: "Unauthorized"});
+  const match = /^\/accounts\/([a-f0-9-]+)(?:\/(connect|disconnect|groups|send))?$/.exec(req.url || "");
+  if (!match || !UUID.test(match[1])) return reply(res, 404, {error: "Not found"});
+  const [, id, action] = match;
+  try {
+    let state = sessions.get(id);
+    if (!action && req.method === "GET") return reply(res, 200, view(state));
+    if (action === "connect" && req.method === "POST") return reply(res, 200, view(await open(id, true)));
+    if (action === "disconnect" && req.method === "POST") {
+      if (state) { state.stopped = true; state.status = "disconnected"; state.qr = null; state.socket.end(undefined); }
+      await store.write(id, {disabled: true});
+      return reply(res, 200, {status: "disconnected"});
+    }
+    if (action === "groups" && req.method === "GET") {
+      if (state?.status !== "connected") return reply(res, 409, {error: "Not connected"});
+      const groups = await state.socket.groupFetchAllParticipating();
+      return reply(res, 200, {groups: Object.values(groups).map(g => ({id: g.id, name: g.subject}))});
+    }
+    if (action === "send" && req.method === "POST") {
+      const input = await body(req);
+      if (!UUID.test(input.id || "") || !/^[0-9-]+@g\.us$/.test(input.group_id || "") ||
+          typeof input.text !== "string" || input.text.length < 20 || [...input.text].length > 1024) return reply(res, 400, {error: "Invalid message"});
+      if (state?.attempts[input.id]) return reply(res, 200, state.attempts[input.id]);
+      if (state?.status !== "connected" || state.busy) return reply(res, 200, {status: "rejected"});
+      state.busy = true;
+      try {
+        const groups = await state.socket.groupFetchAllParticipating();
+        if (!groups[input.group_id]) return reply(res, 200, {status: "rejected"});
+        // Durable reservation before crossing the delivery boundary.
+        state.attempts[input.id] = {status: "unknown"};
+        await store.write(`${id}-attempts`, state.attempts);
+        try {
+          const msg = await state.socket.sendMessage(input.group_id, {text: input.text}, {messageId: input.id.replaceAll("-", "").toUpperCase()});
+          if (msg?.key?.id) state.attempts[input.id] = {status: "sent", message_id: msg.key.id};
+          await store.write(`${id}-attempts`, state.attempts);
+        } catch { /* Remains unknown; never retry here. */ }
+        return reply(res, 200, state.attempts[input.id]);
+      } finally { state.busy = false; }
+    }
+    return reply(res, 404, {error: "Not found"});
+  } catch { return reply(res, 503, {error: "WhatsApp operation unavailable"}); }
+});
+server.listen(3100, "0.0.0.0");
+for (const filename of await readdir(root).catch(() => [])) {
+  const id = filename.replace(/\.enc$/, "");
+  if (UUID.test(id)) open(id).catch(() => {});
+}

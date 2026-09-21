@@ -11,9 +11,11 @@ from sqlalchemy.orm import selectinload
 from app.api.deps import current_user
 from app.api.v1.aliexpress import router as aliexpress_router
 from app.api.v1.automation import router as automation_router
+from app.api.v1.intelligence import router as intelligence_router
 from app.api.v1.link_imports import router as link_imports_router
 from app.api.v1.mercado_livre import router as mercado_livre_router
 from app.api.v1.offer_workflow import router as offer_workflow_router
+from app.api.v1.whatsapp import router as whatsapp_router
 from app.core.config import get_settings
 from app.core.security import create_access_token, decrypt_token, encrypt_token, verify_password
 from app.db.base import (
@@ -57,6 +59,8 @@ router.include_router(mercado_livre_router)
 router.include_router(aliexpress_router)
 router.include_router(link_imports_router)
 router.include_router(offer_workflow_router)
+router.include_router(intelligence_router)
+router.include_router(whatsapp_router)
 
 
 @router.post("/auth/login", response_model=UserOut)

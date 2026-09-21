@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "OfertaBot — Mercado Livre e AliExpress",
-  "version": "1.1.0",
-  "description": "Capture produtos da página aberta: lotes de 30 no Mercado Livre e CSV de até 150 links no AliExpress.",
+  "version": "1.3.0",
+  "description": "Escolha a loja: copie links do Mercado Livre ou exporte produtos completos do AliExpress por CSV.",
   "permissions": [
     "activeTab",
     "scripting",

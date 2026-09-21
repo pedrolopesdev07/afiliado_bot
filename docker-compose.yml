@@ -1,4 +1,10 @@
 services:
+  whatsapp:
+    build: ./whatsapp-bridge
+    env_file: ./backend/.env
+    volumes:
+      - whatsapp_sessions:/data
+    restart: unless-stopped
   redis:
     image: redis:7-alpine
     command: redis-server --appendonly yes
@@ -25,6 +31,8 @@ services:
   backend:
     build: ./backend
     env_file: ./backend/.env
+    volumes:
+      - ./docs:/docs:ro
     ports: ["8000:8000"]
     depends_on:
       postgres:
@@ -52,5 +60,6 @@ services:
     ports: ["3000:3000"]
     depends_on: [backend]
 volumes:
+  whatsapp_sessions:
   postgres_data:
   redis_data:
