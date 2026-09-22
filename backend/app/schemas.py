@@ -13,6 +13,7 @@ from app.db.base import (
     OperationMode,
     PublicationStatus,
 )
+from app.services.affiliate_lifetime import AffiliateGeneratedAt
 from app.services.publication_planning import PublicationPlan
 
 
@@ -47,6 +48,7 @@ class BotOut(ORMModel):
 
 
 class OfferImportIn(BaseModel):
+    affiliate_generated_at: AffiliateGeneratedAt | None = None
     url: str = Field(min_length=10, max_length=2048)
     affiliate_url: str | None = Field(default=None, max_length=2048)
     coupon: str | None = Field(default=None, max_length=100)
@@ -99,6 +101,7 @@ class ProductOut(ORMModel):
 
 
 class OfferCreate(BaseModel):
+    affiliate_generated_at: AffiliateGeneratedAt | None = None
     product: ProductCreate
     affiliate_url: str | None = None
     coupon: str | None = None
@@ -109,6 +112,7 @@ class OfferUpdate(BaseModel):
 
 
 class OfferOut(ORMModel):
+    affiliate_generated_at: datetime | None = None
     id: UUID
     product_id: UUID
     affiliate_url: str | None
@@ -169,7 +173,6 @@ class AutomationSettingsIn(BaseModel):
     run_all_day: bool = True
     allowed_start_minute: int = Field(default=8 * 60, ge=0, le=1439)
     allowed_end_minute: int = Field(default=22 * 60, ge=0, le=1439)
-    ai_enabled: bool = False
     minimum_offer_score: int = Field(default=70, ge=0, le=100)
     copy_style: CopyStyle = CopyStyle.casual
     scheduled_send_enabled: bool = False
@@ -189,7 +192,6 @@ class ContinuousAutomationIn(BaseModel):
     run_all_day: bool = True
     allowed_start_minute: int = Field(default=8 * 60, ge=0, le=1439)
     allowed_end_minute: int = Field(default=22 * 60, ge=0, le=1439)
-    ai_enabled: bool = False
     minimum_offer_score: int = Field(default=70, ge=0, le=100)
     copy_style: CopyStyle = CopyStyle.casual
     repeat_block_days: int = Field(default=30, ge=0, le=365)
@@ -278,6 +280,7 @@ class MarketplaceCategoryOut(ORMModel):
 
 
 class CandidateCreate(BaseModel):
+    affiliate_generated_at: AffiliateGeneratedAt | None = None
     marketplace: str = Field(pattern="^(mercado_livre|shopee|aliexpress|manual)$")
     external_id: str = Field(min_length=1, max_length=150)
     title: str = Field(min_length=2, max_length=500)

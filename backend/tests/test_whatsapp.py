@@ -1,20 +1,16 @@
-import json
 import unittest
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-import httpx
 from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
-from app.api.v1 import intelligence, whatsapp
-from app.core.config import Settings
+from app.api.v1 import whatsapp
 from app.db.base import (
-    AssistantMessage,
     Base,
     Offer,
     Product,
@@ -23,44 +19,12 @@ from app.db.base import (
     WhatsAppDestination,
     WhatsAppPublication,
 )
-from app.services.llm import LLMError, LLMService
 from app.services.whatsapp import account_stats, eligibility, process_queue
 
 
 @compiles(JSONB, "sqlite")
 def sqlite_jsonb(_type, compiler, **kw):
     return "JSON"
-
-
-class GeminiTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.settings = patch("app.services.llm.get_settings", return_value=Settings(_env_file=None, gemini_api_key="synthetic-test-key"))
-        self.settings.start()
-        self.addCleanup(self.settings.stop)
-
-    async def test_http_contract_and_safe_errors(self):
-        with patch("app.services.llm.httpx.AsyncClient") as factory:
-            client = factory.return_value.__aenter__.return_value
-            client.post = AsyncMock(return_value=httpx.Response(403, json={"error": "secret provider details"}))
-            with self.assertRaises(LLMError) as error:
-                await LLMService().generate("test")
-            self.assertEqual(error.exception.status, 503)
-            self.assertNotIn("secret", str(error.exception))
-            call = client.post.call_args
-            self.assertNotIn("key=", call.args[0])
-            self.assertIn("x-goog-api-key", call.kwargs["headers"])
-
-    async def test_refuses_missing_affiliate_and_truncated_output(self):
-        with patch.object(LLMService, "generate", new_callable=AsyncMock) as generate:
-            generate.return_value = {"answer": json.dumps({"suggestions": [
-                {"content": "Uma mensagem longa sem link de afiliado", "rationale": "Teste"} for _ in range(3)]}), "model": "test"}
-            with self.assertRaises(LLMError):
-                await LLMService().suggest({"affiliate_url": "https://test.local/affiliate"}, "casual", "telegram")
-        with patch("app.services.llm.httpx.AsyncClient") as factory:
-            factory.return_value.__aenter__.return_value.post = AsyncMock(return_value=httpx.Response(200, json={
-                "candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "partial"}]}}]}))
-            with self.assertRaises(LLMError):
-                await LLMService().generate("test")
 
 
 class WorkflowTests(unittest.IsolatedAsyncioTestCase):
@@ -110,6 +74,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(HTTPException):
                     await whatsapp.action(identity, whatsapp.ActionIn(action="send"), self.user, s)
                 self.assertEqual(bridge.await_count, 2)
+                self.assertEqual(bridge.call_args.args[2]["image_url"], "https://example.test/a.jpg")
 
     async def test_preview_does_not_send_and_enqueue_is_idempotent(self):
         async with self.sessions() as s:
@@ -131,10 +96,6 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(denied.exception.status_code, 404)
             with self.assertRaises(HTTPException):
                 await whatsapp.connection(self.account.id, self.other, s)
-            with patch.object(intelligence.llm, "suggest", new_callable=AsyncMock) as suggest:
-                with self.assertRaises(HTTPException):
-                    await intelligence.suggest_offer(self.offer.id, intelligence.SuggestIn(), self.other, s)
-                suggest.assert_not_awaited()
             data = self.plan().model_copy(update={"group_ids": ["99999@g.us"]})
             result = await whatsapp.preview(data, self.user, s)
             self.assertTrue(result["plan"][0]["blocked"])
@@ -186,20 +147,3 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                 await process_queue(s)
                 self.assertTrue(all(call.args[0] == "GET" for call in bridge.call_args_list))
 
-    async def test_assistant_context_is_scoped_and_search_does_not_receive_account_data(self):
-        async with self.sessions() as s:
-            response = {"answer": "Análise sem métricas inventadas.", "sources": [], "searched": False,
-                        "search_requested": False, "search_widget": "", "citations": []}
-            with patch.object(intelligence.llm, "generate", new_callable=AsyncMock, return_value=response.copy()) as generate:
-                await intelligence.ask(intelligence.AskIn(question="Como melhorar a operação?", search_web=True), self.user, s)
-                self.assertEqual(generate.await_count, 2)
-                research = generate.call_args_list[0].args[0]
-                self.assertNotIn("Principal", research)
-                prompt = generate.call_args_list[1].args[0]
-                self.assertIn("Principal", prompt)
-                self.assertNotIn("private-hash", prompt)
-                self.assertNotIn("other@test.local", prompt)
-                self.assertEqual(len(await intelligence.history(self.user, s)), 2)
-                self.assertEqual(await intelligence.history(self.other, s), [])
-            await intelligence.clear_history(self.user, s)
-            self.assertEqual(await s.scalar(select(func.count(AssistantMessage.id))), 0)

@@ -1,5 +1,6 @@
 """Publication preferences and one-time scheduling in Brasilia time."""
 from datetime import UTC, datetime, timedelta
+from random import Random
 from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -7,10 +8,12 @@ from zoneinfo import ZoneInfo
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 from sqlalchemy import select
 
-from app.db.base import PublicationQueue, QueueStatus
+from app.db.base import PublicationQueue, QueueStatus, WhatsAppPublication
 
 
 class RhythmProfile(BaseModel):
+    random_mode: Literal["interval", "hour", "day"] = "interval"
+    random_posts: int = Field(default=1, ge=1, le=60)
     name: str = Field(min_length=1, max_length=40)
     min: int = Field(ge=1, le=1440)
     max: int = Field(ge=1, le=1440)
@@ -59,6 +62,12 @@ def validate_rhythm_profiles(profiles: list[RhythmProfile]):
 
 
 class PublicationPolicy(BaseModel):
+    random_mode: Literal["interval", "hour", "day"] = "interval"
+    random_posts: int = Field(default=1, ge=1, le=60)
+    typing_enabled: bool = False
+    typing_random: bool = True
+    typing_min_seconds: int = Field(default=2, ge=1, le=25)
+    typing_max_seconds: int = Field(default=8, ge=1, le=25)
     rhythm_profiles: list[RhythmProfile] = Field(default_factory=list, max_length=20)
     bot_id: UUID | None = None
     destination_ids: list[UUID] = Field(default_factory=list, max_length=20)
@@ -69,12 +78,12 @@ class PublicationPolicy(BaseModel):
 
     @model_validator(mode="after")
     def valid_days(self):
+        if self.typing_max_seconds < self.typing_min_seconds:
+            raise ValueError("O delay máximo deve ser maior ou igual ao mínimo.")
         if any(day < 0 or day > 6 for day in self.allowed_weekdays):
             raise ValueError("Escolha dias da semana válidos.")
         self.allowed_weekdays = sorted(set(self.allowed_weekdays))
         self.destination_ids = list(dict.fromkeys(self.destination_ids))
-        if self.destination_ids and not self.bot_id:
-            raise ValueError("Escolha o bot dos grupos selecionados.")
         return self
 
 
@@ -120,6 +129,12 @@ async def plan_candidate_queue(session, candidate_id, plan: PublicationPlan | No
     if plan is None:
         return
     scheduled, expires = resolve_plan(plan)
+    wa_rows = (await session.scalars(select(WhatsAppPublication).where(
+        WhatsAppPublication.candidate_id == candidate_id,
+        WhatsAppPublication.status == "pending",
+    ).with_for_update())).all()
+    for row in wa_rows:
+        row.scheduled_for, row.expires_at, row.priority = scheduled or datetime.now(UTC), expires, plan.priority
     rows = (await session.scalars(select(PublicationQueue).where(
         PublicationQueue.candidate_id == candidate_id,
         PublicationQueue.status == QueueStatus.pending,
@@ -127,3 +142,30 @@ async def plan_candidate_queue(session, candidate_id, plan: PublicationPlan | No
     for row in rows:
         row.scheduled_for, row.expires_at, row.priority = scheduled, expires, plan.priority
         row.available_at = scheduled or datetime.now(UTC)
+
+
+def random_slot(policy, destination_id, now, last=None, created=None, settings=None):
+    """Stable slots per destination and period; polling never redraws a time."""
+    if policy.random_mode == "interval":
+        return None
+    local = now.astimezone(ZoneInfo("America/Sao_Paulo"))
+    start = local.replace(minute=0, second=0, microsecond=0)
+    width = 60
+    if policy.random_mode == "day":
+        start = start.replace(hour=0)
+        width = 1440
+    for offset in (0, 1):
+        period = start + timedelta(minutes=width * offset)
+        rng = Random(f"{destination_id}:{period.isoformat()}:{policy.random_mode}:{policy.random_posts}")
+        minutes = list(range(width))
+        if settings and not settings.run_all_day:
+            start_minute, end_minute = settings.allowed_start_minute, settings.allowed_end_minute
+            minutes = [m for m in minutes if (
+                start_minute <= (period.hour * 60 + m) % 1440 < end_minute
+                if start_minute <= end_minute else
+                (period.hour * 60 + m) % 1440 >= start_minute or (period.hour * 60 + m) % 1440 < end_minute)]
+        for minute in sorted(rng.sample(minutes, min(len(minutes), policy.random_posts))):
+            slot = period + timedelta(minutes=minute)
+            if (last is None or slot > last) and (created is None or slot >= created):
+                return slot
+    return start + timedelta(minutes=width * 2)

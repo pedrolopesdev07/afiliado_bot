@@ -220,7 +220,6 @@ export default function Automation() {
               run_all_day: data.run_all_day,
               allowed_start_minute: data.allowed_start_minute,
               allowed_end_minute: data.allowed_end_minute,
-              ai_enabled: false,
               minimum_offer_score: Number(v.get("minimum_offer_score")),
               copy_style: v.get("copy_style"),
               repeat_block_days: Number(v.get("repeat_block_days")),

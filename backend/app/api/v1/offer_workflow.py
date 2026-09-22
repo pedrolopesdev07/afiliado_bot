@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, HttpUrl, model_validator
-from sqlalchemy import case, select
+from sqlalchemy import case, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import current_user
@@ -26,9 +26,18 @@ from app.db.base import (
     TelegramBot,
     TelegramDestination,
     User,
+    WhatsAppAccount,
+    WhatsAppDestination,
+    WhatsAppPublication,
 )
 from app.db.session import get_session
 from app.schemas import CandidateOut
+from app.services.affiliate_lifetime import (
+    AffiliateGeneratedAt,
+    lifetime,
+    queued_offers,
+    require_valid_link,
+)
 from app.services.automation import process_publication_queue
 from app.services.publication_planning import (
     PublicationPlan,
@@ -41,7 +50,26 @@ from app.services.queue_diagnostics import diagnose
 router = APIRouter(prefix="/automation", tags=["Central de ofertas"])
 
 
+@router.post("/publication-queue/clear-expired")
+async def clear_expired_queue(user: User = Depends(current_user),
+                              session: AsyncSession = Depends(get_session)):
+    now = datetime.now(UTC)
+    offer_ids = [offer.id for offer, product in await queued_offers(session, user.id)
+                 if lifetime(offer, product.marketplace, now)["affiliate_expired"]]
+    cleared = 0
+    if offer_ids:
+        for model in (PublicationQueue, WhatsAppPublication):
+            result = await session.execute(update(model).where(
+                model.user_id == user.id, model.offer_id.in_(offer_ids),
+                model.status.in_(["pending", "failed"]),
+            ).values(status="cancelled").returning(model.id))
+            cleared += len(result.all())
+        await session.commit()
+    return {"cleared": cleared}
+
+
 class ReviewEdit(BaseModel):
+    affiliate_generated_at: AffiliateGeneratedAt | None = None
     image_url: HttpUrl | None = Field(default=None, max_length=2048)
     title: str = Field(min_length=2, max_length=500)
     current_price: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
@@ -87,19 +115,22 @@ async def publication_settings(data: PublicationSettingsIn, user: User = Depends
                                session: AsyncSession = Depends(get_session)):
     data = PublicationSettingsIn.model_validate(data.model_dump())
     if data.policy.bot_id:
+        from app.services.automation_destinations import selected_destinations
         bot = await session.scalar(select(TelegramBot).where(
             TelegramBot.id == data.policy.bot_id, TelegramBot.user_id == user.id,
-            TelegramBot.active.is_(True),
-        ))
-        if not bot:
-            raise HTTPException(422, "Escolha um bot ativo da sua conta.")
-        destinations = (await session.scalars(select(TelegramDestination).where(
-            TelegramDestination.id.in_(data.policy.destination_ids),
-            TelegramDestination.user_id == user.id, TelegramDestination.bot_id == bot.id,
-            TelegramDestination.active.is_(True), TelegramDestination.bot_can_post.is_(True),
-        ))).all()
-        if len(destinations) != len(data.policy.destination_ids):
-            raise HTTPException(422, "Escolha grupos válidos pertencentes ao bot selecionado.")
+            TelegramBot.active.is_(True)))
+        account = await session.scalar(select(WhatsAppAccount).where(
+            WhatsAppAccount.id == data.policy.bot_id, WhatsAppAccount.user_id == user.id))
+        if not bot and not account:
+            raise HTTPException(422, "Escolha um bot ou número da sua conta.")
+    if data.policy.destination_ids:
+        from app.services.automation_destinations import selected_destinations
+        destinations = await selected_destinations(session, user.id, data.policy.destination_ids)
+        if len(destinations) != len(data.policy.destination_ids) or (data.policy.bot_id and any(
+            (d.account_id if isinstance(d, WhatsAppDestination) else d.bot_id) != data.policy.bot_id
+            for d in destinations
+        )):
+            raise HTTPException(422, "Escolha grupos selecionados pertencentes ao bot ou número.")
     settings = await settings_for(user, session)
     rules = (await session.scalars(select(MiningRule).where(MiningRule.user_id == user.id)
                                   .with_for_update())).all()
@@ -160,7 +191,14 @@ async def edit_review(candidate_id: UUID, data: ReviewEdit,
         raise HTTPException(409, "Esta oferta já saiu da revisão. Atualize a página.")
     if not data.title.strip() or not data.message_text.strip():
         raise HTTPException(422, "Preencha título e mensagem.")
-    for key, value in data.model_dump(exclude={"image_url"}).items():
+    if data.affiliate_generated_at and data.affiliate_generated_at > datetime.now(UTC):
+        raise HTTPException(422, "A geração do link não pode estar no futuro.")
+    if data.affiliate_url != candidate.affiliate_url:
+        candidate.affiliate_generated_at = data.affiliate_generated_at
+        candidate.affiliate_registered_at = datetime.now(UTC)
+    elif data.affiliate_generated_at is not None:
+        candidate.affiliate_generated_at = data.affiliate_generated_at
+    for key, value in data.model_dump(exclude={"image_url", "affiliate_generated_at"}).items():
         setattr(candidate, key, value)
     if data.image_url is not None:
         candidate.image_url = str(data.image_url)
@@ -202,6 +240,8 @@ async def offer_to_review(offer_id: UUID, user: User = Depends(current_user),
     candidate.current_price, candidate.original_price = offer.price_snapshot, offer.original_price_snapshot
     candidate.discount_percentage = offer.discount_snapshot
     candidate.affiliate_url = offer.affiliate_url
+    candidate.affiliate_generated_at = offer.affiliate_generated_at
+    candidate.affiliate_registered_at = offer.affiliate_registered_at or offer.created_at
     candidate.message_text = offer.edited_text or offer.generated_text
     candidate.status = CandidateStatus.pending_review
     candidate.reviewed_at = None
@@ -229,7 +269,9 @@ async def publication_queue(user: User = Depends(current_user), session: AsyncSe
         Product.marketplace, Product.external_id).join(Offer, Offer.id == Publication.offer_id)
         .join(Product, Product.id == Offer.product_id).where(Offer.user_id == user.id,
         Publication.status == PublicationStatus.sent, Publication.sent_at >= datetime.now(UTC) - timedelta(days=366)))).all()
-    return [{**diagnose(q, batches.get(q.link_batch_id) if q.link_batch_id else settings, policy, bot, dest, history, product),
+    result = [{**diagnose(q, batches.get(q.link_batch_id) if q.link_batch_id else settings, policy, bot, dest, history, product),
+             **lifetime(offer, product.marketplace),
+             "offer_id": offer.id, "affiliate_url": offer.affiliate_url,
              "id": q.id, "title": product.title, "marketplace": product.marketplace,
              "destination": dest.name, "message_text": offer.edited_text or offer.generated_text,
              "status": q.status, "error": q.last_error, "priority": q.priority,
@@ -237,6 +279,25 @@ async def publication_queue(user: User = Depends(current_user), session: AsyncSe
              "scheduled_for": q.scheduled_for, "expires_at": q.expires_at,
              "bot_id": bot.id, "bot_name": bot.name, "destination_id": dest.id}
             for q, offer, product, dest, bot in rows]
+    from app.services.whatsapp import automation_delay
+    wa_rows = (await session.execute(select(WhatsAppPublication, WhatsAppAccount, WhatsAppDestination, Product, Offer)
+        .join(WhatsAppAccount, WhatsAppAccount.id == WhatsAppPublication.account_id)
+        .join(WhatsAppDestination, WhatsAppDestination.id == WhatsAppPublication.destination_id)
+        .join(Offer, Offer.id == WhatsAppPublication.offer_id)
+        .join(Product, Product.id == Offer.product_id)
+        .where(WhatsAppPublication.user_id == user.id))).all()
+    for q, account, dest, product, offer in wa_rows:
+        reason, eligible = await automation_delay(session, account, q) if q.status == "pending" else (None, None)
+        result.append({**lifetime(offer, product.marketplace), "offer_id": offer.id, "affiliate_url": offer.affiliate_url, "id": q.id, "channel": "whatsapp", "title": product.title, "marketplace": product.marketplace,
+            "destination": dest.name, "message_text": q.text, "status": "completed" if q.status == "sent" else q.status,
+            "error": q.error, "priority": q.priority, "link_batch_id": None,
+            "scheduled_for": q.scheduled_for, "expires_at": q.expires_at,
+            "bot_id": account.id, "bot_name": f"WhatsApp · {account.phone_number or account.nickname}",
+            "destination_id": dest.id, "delay_reason": reason, "eligible_at": eligible})
+    for item in result:
+        if item["status"] in ("pending", "failed") and item["affiliate_expired"]:
+            item["delay_reason"], item["eligible_at"] = "affiliate_expired", None
+    return result
 
 
 async def owned_queue(session, identity, user_id):
@@ -267,7 +328,39 @@ async def edit_queue(queue_id: UUID, data: QueueEdit, user: User = Depends(curre
             TelegramDestination.active.is_(True), TelegramDestination.bot_can_post.is_(True),
         ))
         if not dest:
-            raise HTTPException(422, "Selecione um grupo válido.")
+            wa_dest = await session.scalar(select(WhatsAppDestination).where(
+                WhatsAppDestination.id == data.destination_id,
+                WhatsAppDestination.user_id == user.id,
+                WhatsAppDestination.active.is_(True), WhatsAppDestination.selected.is_(True),
+            ))
+            if not wa_dest:
+                raise HTTPException(422, "Selecione um grupo válido e selecionado para receber ofertas.")
+            if row.status != QueueStatus.pending:
+                raise HTTPException(409, "Somente envios pendentes podem mudar de canal.")
+            # Serialize migrations of this offer, retaining the original queue as history.
+            offer = await session.scalar(select(Offer).where(
+                Offer.id == row.offer_id, Offer.user_id == user.id).with_for_update())
+            duplicate = await session.scalar(select(WhatsAppPublication.id).where(
+                WhatsAppPublication.user_id == user.id,
+                WhatsAppPublication.offer_id == row.offer_id,
+                WhatsAppPublication.group_id == wa_dest.group_id,
+                WhatsAppPublication.status.in_(["pending", "processing", "sent"]),
+            ))
+            if duplicate:
+                raise HTTPException(409, "Esta oferta já possui um envio para esse grupo do WhatsApp.")
+            if not data.message_text.strip():
+                raise HTTPException(422, "Preencha a mensagem.")
+            session.add(WhatsAppPublication(
+                user_id=user.id, account_id=wa_dest.account_id, destination_id=wa_dest.id,
+                group_id=wa_dest.group_id, offer_id=row.offer_id, candidate_id=row.candidate_id,
+                request_key=str(row.id), text=data.message_text.strip(),
+                scheduled_for=row.scheduled_for or datetime.now(UTC),
+                expires_at=row.expires_at, priority=data.priority,
+            ))
+            row.status = QueueStatus.cancelled
+            row.last_error = "Publicação transferida para o WhatsApp."
+            await session.commit()
+            return {"saved": True, "channel": "whatsapp"}
         duplicate = await session.scalar(select(PublicationQueue.id).where(
             PublicationQueue.offer_id == row.offer_id, PublicationQueue.destination_id == dest.id,
             PublicationQueue.id != row.id,
@@ -323,6 +416,10 @@ async def queue_action(queue_id: UUID, data: QueueAction, user: User = Depends(c
         return {"sent": 0}
     if row.status in (QueueStatus.processing, QueueStatus.completed):
         raise HTTPException(409, "Este envio está em andamento ou já terminou.")
+    if data.action in ("send", "retry"):
+        offer = await session.get(Offer, row.offer_id)
+        product = await session.get(Product, offer.product_id)
+        require_valid_link(offer, product.marketplace)
     if data.action == "cancel":
         row.status = QueueStatus.cancelled
     else:
@@ -341,3 +438,65 @@ async def queue_action(queue_id: UUID, data: QueueAction, user: User = Depends(c
         sent = await process_publication_queue(session, user_id=user.id, queue_ids=[row.id],
                                                link_batch_id=row.link_batch_id, force=True)
     return {"sent": sent}
+
+
+@router.get("/publishers")
+async def publishers(user=Depends(current_user), session=Depends(get_session)):
+    bots = (await session.scalars(select(TelegramBot).where(TelegramBot.user_id == user.id))).all()
+    accounts = (await session.scalars(select(WhatsAppAccount).where(WhatsAppAccount.user_id == user.id))).all()
+    return ([{"id": b.id, "name": b.name, "active": b.active} for b in bots] +
+            [{"id": a.id, "name": f"WhatsApp · {a.phone_number or a.nickname}", "active": True, "channel": "whatsapp"} for a in accounts])
+
+
+@router.get("/destinations")
+async def automation_destinations(user=Depends(current_user), session=Depends(get_session)):
+    telegram = (await session.scalars(select(TelegramDestination).where(
+        TelegramDestination.user_id == user.id, TelegramDestination.active.is_(True)))).all()
+    whatsapp = (await session.scalars(select(WhatsAppDestination).where(
+        WhatsAppDestination.user_id == user.id, WhatsAppDestination.active.is_(True),
+        WhatsAppDestination.selected.is_(True)))).all()
+    return ([{"id": d.id, "bot_id": d.bot_id, "name": d.name, "bot_can_post": d.bot_can_post} for d in telegram] +
+            [{"id": d.id, "bot_id": d.account_id, "name": d.name, "bot_can_post": True} for d in whatsapp])
+
+
+class AffiliateLinkEdit(BaseModel):
+    affiliate_url: HttpUrl = Field(max_length=2048)
+    affiliate_generated_at: AffiliateGeneratedAt
+    message_text: str = Field(min_length=20, max_length=1024)
+
+
+@router.patch("/offers/{offer_id}/affiliate-link")
+async def update_affiliate_link(offer_id: UUID, data: AffiliateLinkEdit,
+                                user=Depends(current_user), session=Depends(get_session)):
+    offer = await session.scalar(select(Offer).where(Offer.id == offer_id, Offer.user_id == user.id))
+    if not offer:
+        raise HTTPException(404, "Oferta não encontrada.")
+    if data.affiliate_generated_at > datetime.now(UTC):
+        raise HTTPException(422, "A geração do link não pode estar no futuro.")
+    url = str(data.affiliate_url)
+    if url not in data.message_text:
+        raise HTTPException(422, "Inclua o novo link afiliado no texto da mensagem.")
+    telegram_rows = (await session.scalars(select(PublicationQueue).where(
+        PublicationQueue.offer_id == offer.id).order_by(PublicationQueue.id).with_for_update()
+        .execution_options(populate_existing=True))).all()
+    whatsapp_rows = (await session.scalars(select(WhatsAppPublication).where(
+        WhatsAppPublication.offer_id == offer.id).order_by(WhatsAppPublication.id).with_for_update()
+        .execution_options(populate_existing=True))).all()
+    if any(q.status == "processing" for q in [*telegram_rows, *whatsapp_rows]):
+        raise HTTPException(409, "Aguarde ou resolva o envio em andamento antes de substituir o link.")
+    offer.affiliate_url, offer.affiliate_generated_at = url, data.affiliate_generated_at
+    offer.edited_text = data.message_text
+    for q in telegram_rows:
+        if q.status in (QueueStatus.pending, QueueStatus.failed):
+            q.last_error = None
+    for q in whatsapp_rows:
+        if q.status in ("pending", "failed"):
+            q.text, q.error = data.message_text, None
+    candidate_ids = {q.candidate_id for q in [*telegram_rows, *whatsapp_rows] if q.candidate_id}
+    for candidate in (await session.scalars(select(ProductCandidate).where(
+        ProductCandidate.id.in_(candidate_ids), ProductCandidate.user_id == user.id))).all():
+        candidate.affiliate_url, candidate.affiliate_generated_at = url, data.affiliate_generated_at
+        candidate.message_text = data.message_text
+    await session.commit()
+    product = await session.get(Product, offer.product_id)
+    return {"saved": True, **lifetime(offer, product.marketplace)}

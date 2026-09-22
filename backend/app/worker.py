@@ -10,9 +10,10 @@ from app.services.whatsapp import process_queue
 settings = get_settings()
 celery = Celery("ofertabot", broker=settings.redis_url, backend=settings.redis_url)
 celery.conf.beat_schedule = {
-    "automation-scan": {"task": "app.worker.automation_tick", "schedule": 60.0},
-    "whatsapp-delivery": {"task": "app.worker.whatsapp_tick", "schedule": 60.0},
+    "automation-scan": {"task": "app.worker.automation_tick", "schedule": 60.0, "options": {"expires": 60}},
+    "whatsapp-delivery": {"task": "app.worker.whatsapp_tick", "schedule": 60.0, "options": {"expires": 60}},
 }
+celery.conf.worker_prefetch_multiplier = 1
 celery.conf.timezone = "America/Sao_Paulo"
 
 
@@ -27,7 +28,7 @@ async def tick():
         await engine.dispose()
 
 
-@celery.task(name="app.worker.automation_tick")
+@celery.task(name="app.worker.automation_tick", ignore_result=True)
 def automation_tick():
     return asyncio.run(tick())
 
@@ -40,6 +41,6 @@ async def whatsapp_run():
         await engine.dispose()
 
 
-@celery.task(name="app.worker.whatsapp_tick")
+@celery.task(name="app.worker.whatsapp_tick", ignore_result=True)
 def whatsapp_tick():
     return asyncio.run(whatsapp_run())

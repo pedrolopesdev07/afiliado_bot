@@ -104,15 +104,6 @@ def pk():
     return mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
 
 
-class AssistantMessage(Base, TimestampMixin):
-    __tablename__ = "assistant_messages"
-    id: Mapped[uuid.UUID] = pk()
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
-    role: Mapped[str] = mapped_column(String(20))
-    content: Mapped[str] = mapped_column(Text)
-    sources: Mapped[list] = mapped_column(JSONB, default=list)
-
-
 class WhatsAppAccount(Base, TimestampMixin):
     __tablename__ = "whatsapp_accounts"
     id: Mapped[uuid.UUID] = pk()
@@ -147,6 +138,7 @@ class WhatsAppDestination(Base, TimestampMixin):
     group_id: Mapped[str] = mapped_column(String(100))
     name: Mapped[str] = mapped_column(String(200))
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    selected: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class WhatsAppPublication(Base, TimestampMixin):
@@ -166,6 +158,9 @@ class WhatsAppPublication(Base, TimestampMixin):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     message_id: Mapped[str | None] = mapped_column(String(150))
     error: Mapped[str | None] = mapped_column(String(500))
+    candidate_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("product_candidates.id"))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    priority: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class User(Base, TimestampMixin):
@@ -228,6 +223,8 @@ class Offer(Base, TimestampMixin):
     user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), index=True)
     product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"))
     affiliate_url: Mapped[str | None] = mapped_column(Text)
+    affiliate_generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    affiliate_registered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     price_snapshot: Mapped[Decimal] = mapped_column(Numeric(12, 2))
     original_price_snapshot: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     discount_snapshot: Mapped[int | None] = mapped_column(Integer)
@@ -289,7 +286,6 @@ class AutomationSettings(Base, TimestampMixin):
     run_all_day: Mapped[bool] = mapped_column(Boolean, default=True)
     allowed_start_minute: Mapped[int] = mapped_column(Integer, default=8 * 60)
     allowed_end_minute: Mapped[int] = mapped_column(Integer, default=22 * 60)
-    ai_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     minimum_offer_score: Mapped[int] = mapped_column(Integer, default=70)
     copy_style: Mapped[CopyStyle] = mapped_column(Enum(CopyStyle), default=CopyStyle.casual)
     scheduled_send_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -352,6 +348,8 @@ class ProductCandidate(Base, TimestampMixin):
     title: Mapped[str] = mapped_column(String(500))
     product_url: Mapped[str] = mapped_column(Text)
     affiliate_url: Mapped[str | None] = mapped_column(Text)
+    affiliate_generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    affiliate_registered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     image_url: Mapped[str] = mapped_column(Text)
     current_price: Mapped[Decimal] = mapped_column(Numeric(12, 2))
     original_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))

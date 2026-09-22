@@ -11,8 +11,8 @@ from sqlalchemy.orm import selectinload
 from app.api.deps import current_user
 from app.api.v1.aliexpress import router as aliexpress_router
 from app.api.v1.automation import router as automation_router
-from app.api.v1.intelligence import router as intelligence_router
 from app.api.v1.link_imports import router as link_imports_router
+from app.api.v1.maintenance import router as maintenance_router
 from app.api.v1.mercado_livre import router as mercado_livre_router
 from app.api.v1.offer_workflow import router as offer_workflow_router
 from app.api.v1.whatsapp import router as whatsapp_router
@@ -46,6 +46,7 @@ from app.schemas import (
     PublicationOut,
     UserOut,
 )
+from app.services.affiliate_lifetime import expired_offer_count, require_valid_link
 from app.services.copy import CopyGenerator
 from app.services.product_import import ProductImporter, ProductImportError
 from app.services.telegram import TelegramDeliveryUnknown, TelegramError, TelegramService
@@ -54,12 +55,13 @@ router = APIRouter()
 telegram = TelegramService()
 copy_generator = CopyGenerator()
 product_importer = ProductImporter()
+
+router.include_router(maintenance_router)
 router.include_router(automation_router)
 router.include_router(mercado_livre_router)
 router.include_router(aliexpress_router)
 router.include_router(link_imports_router)
 router.include_router(offer_workflow_router)
-router.include_router(intelligence_router)
 router.include_router(whatsapp_router)
 
 
@@ -317,6 +319,7 @@ async def create_offer(
         user_id=user.id,
         product_id=p.id,
         affiliate_url=data.affiliate_url,
+        affiliate_generated_at=data.affiliate_generated_at,
         price_snapshot=p.price,
         original_price_snapshot=p.original_price,
         discount_snapshot=p.discount_percentage,
@@ -364,6 +367,7 @@ async def import_offer(
         user_id=user.id,
         product_id=product.id,
         affiliate_url=data.affiliate_url,
+        affiliate_generated_at=data.affiliate_generated_at,
         price_snapshot=product.price,
         original_price_snapshot=product.original_price,
         discount_snapshot=product.discount_percentage,
@@ -447,6 +451,7 @@ async def send_publication(
         or dest.bot_id != bot.id
     ):
         raise HTTPException(400, "Oferta, bot ou destino inválido")
+    require_valid_link(offer, offer.product.marketplace)
     pub = Publication(
         offer_id=offer.id,
         bot_id=bot.id,
@@ -503,6 +508,7 @@ async def dashboard(
         return await session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
 
     return {
+        "expired_offers": await expired_offer_count(session, user.id),
         "period_days": days,
         "bots": await count(select(TelegramBot.id).where(TelegramBot.user_id == user.id)),
         "destinations": await count(select(TelegramDestination.id).where(TelegramDestination.user_id == user.id)),

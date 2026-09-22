@@ -6,6 +6,7 @@ import baileys, {BufferJSON, DisconnectReason, fetchLatestBaileysVersion, initAu
 import pino from "pino";
 import QRCode from "qrcode";
 import {encryptedStore} from "./storage.mjs";
+import {offerMessage} from "./offer-message.mjs";
 
 const makeWASocket = typeof baileys === "function" ? baileys : baileys.default;
 const token = process.env.WHATSAPP_BRIDGE_TOKEN;
@@ -109,6 +110,10 @@ const server = http.createServer(async (req, res) => {
       const input = await body(req);
       if (!UUID.test(input.id || "") || !/^[0-9-]+@g\.us$/.test(input.group_id || "") ||
           typeof input.text !== "string" || input.text.length < 20 || [...input.text].length > 1024) return reply(res, 400, {error: "Invalid message"});
+      if (input.typing_seconds !== undefined && (!Number.isInteger(input.typing_seconds) || input.typing_seconds < 0 || input.typing_seconds > 25)) return reply(res, 400, {error: "Invalid typing delay"});
+      let content;
+      try { content = offerMessage(input); }
+      catch { return reply(res, 400, {error: "Invalid image URL"}); }
       if (state?.attempts[input.id]) return reply(res, 200, state.attempts[input.id]);
       if (state?.status !== "connected" || state.busy) return reply(res, 200, {status: "rejected"});
       state.busy = true;
@@ -119,7 +124,18 @@ const server = http.createServer(async (req, res) => {
         state.attempts[input.id] = {status: "unknown"};
         await store.write(`${id}-attempts`, state.attempts);
         try {
-          const msg = await state.socket.sendMessage(input.group_id, {text: input.text}, {messageId: input.id.replaceAll("-", "").toUpperCase()});
+          if (input.typing_seconds) {
+            try {
+              await state.socket.presenceSubscribe(input.group_id);
+              for (let remaining = input.typing_seconds; remaining > 0; remaining -= 5) {
+                await state.socket.sendPresenceUpdate("composing", input.group_id);
+                await new Promise(resolve => setTimeout(resolve, Math.min(remaining, 5) * 1000));
+              }
+            } finally {
+              await state.socket.sendPresenceUpdate("paused", input.group_id).catch(() => {});
+            }
+          }
+          const msg = await state.socket.sendMessage(input.group_id, content, {messageId: input.id.replaceAll("-", "").toUpperCase()});
           if (msg?.key?.id) state.attempts[input.id] = {status: "sent", message_id: msg.key.id};
           await store.write(`${id}-attempts`, state.attempts);
         } catch { /* Remains unknown; never retry here. */ }

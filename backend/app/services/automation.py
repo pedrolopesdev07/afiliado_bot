@@ -32,11 +32,15 @@ from app.db.base import (
     SystemEvent,
     TelegramBot,
     TelegramDestination,
+    WhatsAppDestination,
+    WhatsAppPublication,
 )
+from app.services.affiliate_lifetime import EXPIRED_MESSAGE, lifetime
+from app.services.automation_destinations import selected_destinations
 from app.services.commissions import estimate_commission
 from app.services.copy import CopyGenerator
 from app.services.marketplaces import NormalizedProduct, provider_for
-from app.services.publication_planning import PublicationPolicy
+from app.services.publication_planning import PublicationPolicy, random_slot
 from app.services.telegram import TelegramDeliveryUnknown, TelegramError, TelegramService
 
 copy_generator = CopyGenerator()
@@ -358,6 +362,8 @@ async def scan_rule(
                 if candidate.affiliate_url:
                     values.pop("affiliate_url", None)
                     values["message_text"] = candidate.message_text
+                if values.get("affiliate_url") and not candidate.affiliate_url:
+                    candidate.affiliate_registered_at = datetime.now(UTC)
                 for key, value in values.items():
                     setattr(candidate, key, value)
                 if candidate.status != CandidateStatus.pending_review:
@@ -523,12 +529,7 @@ async def enqueue_approved_candidate(
     if not selected_ids:
         return []
     selected_ids = [UUID(str(identity)) for identity in selected_ids]
-    destinations = (await session.scalars(select(TelegramDestination).where(
-            TelegramDestination.user_id == candidate.user_id,
-            TelegramDestination.active.is_(True),
-            TelegramDestination.bot_can_post.is_(True),
-            TelegramDestination.id.in_(selected_ids),
-        ))).all()
+    destinations = await selected_destinations(session, candidate.user_id, selected_ids)
     if not candidate.affiliate_url or not destinations:
         return []
     settings = (await session.execute(select(AutomationSettings).where(
@@ -537,6 +538,25 @@ async def enqueue_approved_candidate(
     cutoff = datetime.now(UTC) - timedelta(days=settings.repeat_block_days if settings else 30)
     queues = []
     for destination in destinations:
+        if isinstance(destination, WhatsAppDestination):
+            existing = await session.scalar(select(WhatsAppPublication).join(
+                Offer, Offer.id == WhatsAppPublication.offer_id).where(
+                WhatsAppPublication.user_id == candidate.user_id,
+                WhatsAppPublication.group_id == destination.group_id,
+                Offer.product_id == offer.product_id,
+                WhatsAppPublication.status.in_(["pending", "processing", "sent"]),
+                WhatsAppPublication.created_at >= cutoff,
+            ).limit(1))
+            if existing:
+                queues.append(existing)
+                continue
+            queue = WhatsAppPublication(user_id=candidate.user_id, account_id=destination.account_id,
+                destination_id=destination.id, group_id=destination.group_id, offer_id=offer.id,
+                candidate_id=candidate.id, request_key=str(offer.id),
+                text=offer.edited_text or offer.generated_text, scheduled_for=datetime.now(UTC))
+            session.add(queue)
+            queues.append(queue)
+            continue
         existing = (await session.execute(
             select(PublicationQueue)
             .join(ProductCandidate, ProductCandidate.id == PublicationQueue.candidate_id)
@@ -604,6 +624,8 @@ async def promote_candidate(
     offer = Offer(
         user_id=candidate.user_id,
         product_id=product.id, affiliate_url=link,
+        affiliate_generated_at=candidate.affiliate_generated_at if link == candidate.affiliate_url else None,
+        affiliate_registered_at=(candidate.affiliate_registered_at or candidate.created_at) if link == candidate.affiliate_url else datetime.now(UTC),
         price_snapshot=candidate.current_price,
         original_price_snapshot=candidate.original_price,
         discount_snapshot=candidate.discount_percentage,
@@ -754,6 +776,11 @@ async def process_publication_queue(
                 .order_by(Publication.sent_at.desc())
                 .limit(1)
             )
+            from app.services.queue_diagnostics import aware
+            slot = random_slot(policy, item.destination_id, now, aware(last_sent), aware(item.created_at), settings)
+            if slot and slot > now:
+                await session.commit()
+                continue
             if last_sent:
                 if last_sent.tzinfo is None:
                     last_sent = last_sent.replace(tzinfo=UTC)
@@ -786,6 +813,10 @@ async def process_publication_queue(
             item.status, item.last_error = QueueStatus.failed, "Bot, destino ou oferta indisponível."
             continue
         product = await session.get(Product, offer.product_id)
+        if product and lifetime(offer, product.marketplace)["affiliate_expired"]:
+            item.last_error = EXPIRED_MESSAGE
+            await session.commit()
+            continue
         if product and session.get_bind().dialect.name == "postgresql":
             lock_material = (
                 f"{item.destination_id}:{product.marketplace}:{product.external_id}".encode()

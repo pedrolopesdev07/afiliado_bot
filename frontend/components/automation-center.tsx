@@ -1,8 +1,7 @@
 "use client";
-import {AssistantMarkdown} from "@/components/assistant-markdown";
-import {LLMSuggestions} from "@/components/llm-suggestions";
 
 import Link from "next/link";
+import {AffiliateLinkControl, AffiliateLifetime} from "@/components/affiliate-link-control";
 import { useEffect, useState, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Save, Send, Trash2, Pause, Play } from "lucide-react";
@@ -25,6 +24,8 @@ import {
 } from "@/components/publication-controls";
 
 type Candidate = {
+  affiliate_generated_at: string | null;
+  created_at: string;
   id: string;
   title: string;
   marketplace: string;
@@ -33,7 +34,8 @@ type Candidate = {
   affiliate_url: string | null;
   message_text: string | null;
 };
-type Queue = {
+type Queue = AffiliateLifetime & {
+  channel?: "whatsapp";
   delay_reason: string | null;
   eligible_at: string | null;
   bot_id: string;
@@ -64,6 +66,8 @@ type Settings = {
 };
 const statusColors: Record<string, string> = {
   Revisar: "#007aff", Programadas: "#8854d0", Prontas: "#248a3d",
+  "Ofertas expiradas": "#d93025",
+  "Em andamento": "#b87900", Enviados: "#248a3d",
   "Aguardando regras": "#b87900", "Com falha": "#d93025",
 };
 const marketplaceName = (value: string) =>
@@ -74,14 +78,15 @@ const marketplaceName = (value: string) =>
       : "Manual";
 const statusName: Record<string, string> = {
   pending: "Aguardando envio",
-  processing: "Enviando",
-  completed: "Concluído",
+  processing: "Em andamento",
+  completed: "Enviado",
   failed: "Falhou",
   cancelled: "Cancelado",
 };
 const delayLabels: Record<string, string> = {
+  affiliate_expired: "Link afiliado expirado. Atualize o link e a data de geração para liberar o envio.",
   delivery_unknown: "Envio sem confirmação. Confira a mensagem no canal e informe o resultado abaixo.",
-  sending: "Aguardando confirmação do Telegram",
+  sending: "Aguardando confirmação do envio",
   ready: "Pronta para processamento", paused: "Automação pausada", scheduled: "Programada",
   rhythm: "Intervalo entre posts", hours: "Fora do horário", weekday: "Dia não permitido",
   hourly: "Limite por hora", daily: "Limite diário", duplicate: "Produto repetido",
@@ -119,6 +124,7 @@ function ReviewCard({
     title: item.title,
     current_price: item.current_price,
     affiliate_url: item.affiliate_url ?? "",
+    affiliate_generated_at: item.affiliate_generated_at,
     message_text: item.message_text ?? "",
   });
   const [persisted, setPersisted] = useState(draft);
@@ -233,10 +239,11 @@ function ReviewCard({
             type="url"
             value={draft.affiliate_url}
             onChange={(e) =>
-              setDraft({ ...draft, affiliate_url: e.target.value })
+              setDraft({ ...draft, affiliate_url: e.target.value, affiliate_generated_at: null })
             }
           />
         </label>
+        <label className="block"><span className="label">Geração do link afiliado (Brasília, opcional)</span><input type="datetime-local" value={brasiliaInput(draft.affiliate_generated_at)} max={brasiliaInput(new Date().toISOString())} onChange={e => setDraft({...draft, affiliate_generated_at: e.target.value ? new Date(`${e.target.value}-03:00`).toISOString() : null})}/><span className="muted text-xs">Informe quando gerou o link. Sem essa informação, o cadastro será usado como estimativa.</span></label>
         <label className="block">
           <span className="label">Mensagem para os grupos</span>
           <textarea
@@ -253,7 +260,7 @@ function ReviewCard({
           As edições são salvas após 1 segundo de inatividade.
         </p>
         <p role="status" className="muted text-xs">{action.isPending ? "Salvando…" : dirty ? "Alterações não salvas" : "✓ Edição salva"}</p>
-        <LLMSuggestions identity={item.id} kind="candidates" onApply={text => setDraft({...draft, message_text: text})}/><p className="muted text-xs">Checklist: {draft.title.trim().length >= 5 ? "✓" : "○"} título (5 caracteres) · {Number(draft.current_price) > 0 ? "✓" : "○"} preço positivo · {/https?:\/\//.test(draft.affiliate_url) ? "✓" : "○"} link · {draft.message_text.trim().length >= 50 ? "✓" : "○"} mensagem (50–1024 caracteres) · {destinations.length ? "✓" : "○"} destino</p>
+        <p className="muted text-xs">Checklist: {draft.title.trim().length >= 5 ? "✓" : "○"} título (5 caracteres) · {Number(draft.current_price) > 0 ? "✓" : "○"} preço positivo · {/https?:\/\//.test(draft.affiliate_url) ? "✓" : "○"} link · {draft.message_text.trim().length >= 50 ? "✓" : "○"} mensagem (50–1024 caracteres) · {destinations.length ? "✓" : "○"} destino</p>
         <details className="rounded-xl border border-[var(--line)] p-3">
           <summary className="cursor-pointer font-semibold text-sm">
             Prioridade, agendamento e prazo desta oferta
@@ -337,7 +344,6 @@ function QueueCard({
   groups: GroupChoice[];
 }) {
   const [message, setMessage] = useState(item.message_text);
-  const explanation = useMutation({mutationFn: () => api<{answer: string}>(`/queue/${item.id}/diagnose`)});
 
   const [botId, setBotId] = useState(item.bot_id);
   const [destinationId, setDestinationId] = useState(item.destination_id);
@@ -385,10 +391,8 @@ function QueueCard({
           {statusName[item.status] ?? item.status}
         </span>
       </div>
+      <AffiliateLinkControl key={`${item.offer_id}:${item.affiliate_generated_at}:${item.affiliate_url}`} item={item} refresh={refresh}/>
       {item.delay_reason && <p className="rounded-lg border border-[var(--line)] p-2 text-sm">{delayLabels[item.delay_reason] ?? item.delay_reason}{item.eligible_at && ` · A partir de ${new Date(item.eligible_at).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" })}`}</p>}
-      <button type="button" className="btn-secondary" disabled={explanation.isPending} onClick={() => explanation.mutate()}>{explanation.isPending ? "Analisando..." : "Explicar com IA"}</button>
-      {explanation.error && <p role="alert" className="text-rose-500 text-sm">{explanation.error.message}</p>}
-      {explanation.data && <AssistantMarkdown className="text-sm rounded-xl border border-[var(--line)] p-3">{explanation.data.answer}</AssistantMarkdown>}
       {item.status === "processing" && item.delay_reason === "delivery_unknown" && (
         <div className="flex flex-wrap gap-2">
           <button className="btn-secondary" disabled={action.isPending} onClick={() => action.mutate("confirm_sent")}>
@@ -419,7 +423,7 @@ function QueueCard({
           value={message}
           onChange={(e) => setMessage(e.target.value)}
         />
-        {!locked && <LLMSuggestions identity={item.id} kind="queue" onApply={setMessage}/>}
+
         <p className="muted mt-2 text-xs">
           A edição da mensagem vale para todos os grupos desta oferta que ainda
           não receberam o envio.
@@ -433,7 +437,7 @@ function QueueCard({
           <fieldset disabled={action.isPending} className="mt-4 space-y-4">
             <div className="grid gap-3 sm:grid-cols-2">
               <label>
-                <span className="label">Bot</span>
+                <span className="label">Bot ou número</span>
                 <select
                   value={botId}
                   onChange={(e) => {
@@ -443,7 +447,7 @@ function QueueCard({
                 >
                   {bots.map((bot) => (
                     <option key={bot.id} value={bot.id}>
-                      {bot.name}
+                      {bot.name} - {bot.channel === "whatsapp" ? "WhatsApp" : "Telegram"}
                     </option>
                   ))}
                 </select>
@@ -461,7 +465,7 @@ function QueueCard({
                     )
                     .map((group) => (
                       <option key={group.id} value={group.id}>
-                        {group.name}
+                        {group.name} - {bots.find(bot => bot.id === group.bot_id)?.channel === "whatsapp" ? "WhatsApp" : "Telegram"}
                       </option>
                     ))}
                 </select>
@@ -484,6 +488,7 @@ function QueueCard({
             className="btn"
             disabled={
               action.isPending ||
+              item.affiliate_expired ||
               message !== item.message_text ||
               destinationId !== item.destination_id
             }
@@ -537,13 +542,14 @@ const rhythmPresets: RhythmProfile[] = [
         { name: "Conservador", min: 120, max: 360, hour: 5, day: 20, start: 540, end: 1080, weekdays: [0,1,2,3], all_day: false, repeat: 60 },
 ];
 const rhythmValues = (s: Settings): Omit<RhythmProfile, "name"> => ({
+  random_mode: s.policy.random_mode ?? "interval", random_posts: s.policy.random_posts ?? 1,
   min: s.minimum_interval_minutes, max: s.maximum_interval_minutes,
   hour: s.hourly_limit, day: s.policy.daily_limit, start: s.allowed_start_minute,
   end: s.allowed_end_minute, weekdays: [...s.policy.allowed_weekdays].sort(),
   repeat: s.repeat_block_days, all_day: s.run_all_day,
 });
 const matchesProfile = (s: Settings, p: RhythmProfile) => {
-  const {name, ...values} = p;
+  const {name, ...values} = {random_mode: "interval", random_posts: 1, ...p};
   const current = rhythmValues(s);
   return (Object.keys(current) as (keyof typeof current)[]).every(key =>
     (current.all_day && (key === "start" || key === "end")) ||
@@ -615,7 +621,7 @@ function PublicationSettings({
                   return;
                 }
                 setProfileDeselected(false);
-                setSettings({...settings, minimum_interval_minutes: preset.min, maximum_interval_minutes: preset.max, hourly_limit: preset.hour, allowed_start_minute: preset.start, allowed_end_minute: preset.end, run_all_day: preset.all_day, repeat_block_days: preset.repeat, policy: {...settings.policy, daily_limit: preset.day, allowed_weekdays: [...preset.weekdays]}});
+                setSettings({...settings, minimum_interval_minutes: preset.min, maximum_interval_minutes: preset.max, hourly_limit: preset.hour, allowed_start_minute: preset.start, allowed_end_minute: preset.end, run_all_day: preset.all_day, repeat_block_days: preset.repeat, policy: {...settings.policy, random_mode: preset.random_mode ?? "interval", random_posts: preset.random_posts ?? 1, daily_limit: preset.day, allowed_weekdays: [...preset.weekdays]}});
               }}>
               <span className="flex flex-wrap items-center justify-between gap-2 font-bold"><span className="break-all">{preset.name}</span>{selected && <Check size={18} />}</span>
               <span className="mt-2 block text-xs opacity-80">{preset.min}–{preset.max} min entre posts · {preset.hour}/hora</span>
@@ -713,6 +719,23 @@ function PublicationSettings({
           </select>
         </label>
 <p className="muted text-xs">A prioridade individual vem antes da preferência de plataforma.</p></section>
+      <section className="space-y-4 rounded-xl border border-[var(--line)] p-4">
+        <h3 className="font-bold">Horários aleatórios</h3>
+        <label><span className="label">Modo de publicação</span><select value={settings.policy.random_mode ?? "interval"} onChange={e => setSettings({...settings, policy: {...settings.policy, random_mode: e.target.value as PublicationPolicy["random_mode"]}})}>
+          <option value="interval">Intervalo entre posts</option><option value="hour">Minutos aleatórios dentro de cada hora</option><option value="day">Horários aleatórios durante o dia</option>
+        </select></label>
+        {settings.policy.random_mode && settings.policy.random_mode !== "interval" && <label><span className="label">Quantidade de horários por {settings.policy.random_mode === "hour" ? "hora" : "dia"}, por grupo</span><input type="number" min={1} max={60} value={settings.policy.random_posts ?? 1} onChange={e => setSettings({...settings, policy: {...settings.policy, random_posts: Number(e.target.value)}})}/></label>}
+        <p className="muted text-xs">Os horários são sorteados por grupo a cada período, dentro da janela permitida. Pausas, intervalos e limites continuam valendo; a quantidade é um máximo de oportunidades de envio.</p>
+      </section>
+      <section className="space-y-4 rounded-xl border border-[var(--line)] p-4">
+        <h3 className="font-bold">WhatsApp: mostrar “digitando...”</h3>
+        <label><span className="label">Ativar antes do envio</span><select value={settings.policy.typing_enabled ? "yes" : "no"} onChange={e => setSettings({...settings, policy: {...settings.policy, typing_enabled: e.target.value === "yes"}})}><option value="no">Não</option><option value="yes">Sim</option></select></label>
+        {settings.policy.typing_enabled && <div className="grid gap-3 sm:grid-cols-3">
+          <label><span className="label">Aleatoriedade do delay</span><select value={settings.policy.typing_random === false ? "fixed" : "random"} onChange={e => setSettings({...settings, policy: {...settings.policy, typing_random: e.target.value === "random"}})}><option value="random">Aleatório entre mínimo e máximo</option><option value="fixed">Fixo</option></select></label>
+          <label><span className="label">{settings.policy.typing_random === false ? "Delay" : "Delay mínimo"} (segundos)</span><input type="number" min={1} max={25} value={settings.policy.typing_min_seconds ?? 2} onChange={e => setSettings({...settings, policy: {...settings.policy, typing_min_seconds: Number(e.target.value), typing_max_seconds: Math.max(Number(e.target.value), settings.policy.typing_max_seconds ?? 8)}})}/></label>
+          {settings.policy.typing_random !== false && <label><span className="label">Delay máximo (segundos)</span><input type="number" min={settings.policy.typing_min_seconds ?? 2} max={25} value={settings.policy.typing_max_seconds ?? 8} onChange={e => setSettings({...settings, policy: {...settings.policy, typing_max_seconds: Number(e.target.value)}})}/></label>}
+        </div>}
+      </section>
       <section className="space-y-4 rounded-xl border border-[var(--line)] p-4"><h3 className="font-bold">Limites de ritmo</h3><p className="muted text-xs">Intervalos por grupo; limites por bot, compartilhados entre os grupos.</p>
       <div className="grid gap-4 sm:grid-cols-3">
         <label>
@@ -937,6 +960,11 @@ export default function AutomationCenter() {
     setDirtyCount(dirtyReviews.current.size);
   }).current;
   const [tab, setTab] = useState("review");
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("tab") === "queue") setTab("queue");
+    if (["processing", "completed", "affiliate_expired"].includes(params.get("status") ?? "")) setStatus(params.get("status")!);
+  }, []);
   const [marketplace, setMarketplace] = useState("");
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("");
@@ -970,12 +998,12 @@ export default function AutomationCenter() {
     },
   });
   const groups = useQuery({
-    queryKey: ["destinations"],
-    queryFn: () => api<GroupChoice[]>("/telegram-destinations"),
+    queryKey: ["automation-destinations"],
+    queryFn: () => api<GroupChoice[]>("/automation/destinations"),
   });
   const bots = useQuery({
-    queryKey: ["bots"],
-    queryFn: () => api<BotChoice[]>("/bots"),
+    queryKey: ["automation-publishers"],
+    queryFn: () => api<BotChoice[]>("/automation/publishers"),
   });
   useEffect(() => {
     if (settings.data && !routingTouched) {
@@ -984,6 +1012,8 @@ export default function AutomationCenter() {
     }
   }, [settings.data, routingTouched]);
   const refresh = () => {
+    qc.invalidateQueries({ queryKey: ["summary"] });
+    qc.invalidateQueries({ queryKey: ["wa-queue"] });
     qc.invalidateQueries({ queryKey: ["candidates"] });
     qc.invalidateQueries({ queryKey: ["publication-queue"] });
   };
@@ -993,6 +1023,10 @@ export default function AutomationCenter() {
       setSelected([]);
       refresh();
     },
+  });
+  const clearExpired = useMutation({
+    mutationFn: () => api<{ cleared: number }>("/automation/publication-queue/clear-expired", { method: "POST" }),
+    onSuccess: refresh,
   });
   const selectedIds = selected.filter((id) =>
     candidates.data?.some((item) => item.id === id && validReview(item)) && !dirtyReviews.current.has(id),
@@ -1027,6 +1061,9 @@ export default function AutomationCenter() {
             ? item.status === "pending" &&
               !!item.scheduled_for &&
               new Date(item.scheduled_for) > new Date()
+            : status === "affiliate_expired" ? item.affiliate_expired && ["pending", "failed"].includes(item.status)
+            : status === "ready" ? item.status === "pending" && item.delay_reason === "ready"
+            : status === "rules" ? item.status === "pending" && item.delay_reason !== "ready" && item.delay_reason !== "scheduled"
             : item.status === status)),
     ) ?? [];
   const error =
@@ -1036,7 +1073,7 @@ export default function AutomationCenter() {
     bots.error ||
     groups.error ||
     bulk.error ||
-    clear.error;
+    clear.error || clearExpired.error;
   return (
     <div className="space-y-6">
       <header>
@@ -1061,7 +1098,7 @@ export default function AutomationCenter() {
 
         <div className="flex flex-wrap justify-between gap-3"><h2 className="font-bold">Status atual</h2><span className={`rounded-full px-3 py-1 text-sm font-semibold ${settings.data?.enabled ? "status-ok bg-green-500/10" : "status-warn bg-amber-500/10"}`}>{settings.data ? settings.data.enabled ? "Automação ativa" : "Automação pausada — próximos envios automáticos suspensos" : "Carregando estado…"}</span></div>
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-          {[ ["Revisar", candidates.data?.length ?? 0], ["Programadas", queue.data?.filter(q => q.status === "pending" && q.scheduled_for && new Date(q.scheduled_for) > new Date()).length ?? 0], ["Prontas", queue.data?.filter(q => q.delay_reason === "ready").length ?? 0], ["Aguardando regras", queue.data?.filter(q => q.status === "pending" && q.delay_reason !== "ready" && q.delay_reason !== "scheduled").length ?? 0], ["Com falha", queue.data?.filter(q => q.status === "failed").length ?? 0] ].map(([label, count]) => <div key={label} className="automation-status rounded-xl border p-3" style={{ "--status-color": statusColors[String(label)] } as React.CSSProperties}><p className="text-sm font-semibold">{label}</p><p className="text-2xl font-bold">{count}</p></div>)}
+          {[ ["Revisar", candidates.data?.length ?? 0], ["Programadas", queue.data?.filter(q => q.status === "pending" && q.scheduled_for && new Date(q.scheduled_for) > new Date()).length ?? 0], ["Prontas", queue.data?.filter(q => q.delay_reason === "ready").length ?? 0], ["Aguardando regras", queue.data?.filter(q => q.status === "pending" && q.delay_reason !== "ready" && q.delay_reason !== "scheduled").length ?? 0], ["Ofertas expiradas", new Set(queue.data?.filter(q => q.affiliate_expired && ["pending", "failed"].includes(q.status)).map(q => q.offer_id)).size], ["Com falha", queue.data?.filter(q => q.status === "failed").length ?? 0], ["Em andamento", queue.data?.filter(q => q.status === "processing").length ?? 0], ["Enviados", queue.data?.filter(q => q.status === "completed").length ?? 0] ].map(([label, count]) => <button type="button" key={label} onClick={() => {setTab(label === "Revisar" ? "review" : "queue"); setStatus(({"Em andamento": "processing", Enviados: "completed", Programadas: "scheduled", Prontas: "ready", "Aguardando regras": "rules", "Com falha": "failed", "Ofertas expiradas": "affiliate_expired"} as Record<string, string>)[String(label)] || ""); setMarketplace(""); setSearch(""); setQueueBotFilter(""); window.setTimeout(() => document.getElementById("automation-content")?.scrollIntoView({behavior: "smooth", block: "start"}), 0);}} className="automation-status rounded-xl border p-3 text-left cursor-pointer hover:brightness-95 focus-visible:ring-2" style={{ "--status-color": statusColors[String(label)] } as React.CSSProperties}><p className="text-sm font-semibold">{label}</p><p className="text-2xl font-bold">{count}</p></button>)}
         </div>
         <p className="muted text-xs">Revisão: {candidates.data?.filter(q => q.marketplace === "mercado_livre").length ?? 0} Mercado Livre · {candidates.data?.filter(q => q.marketplace === "shopee").length ?? 0} Shopee. Publicação conta envios por grupo. Atualização a cada 10 segundos.</p>
       </section>
@@ -1117,6 +1154,7 @@ export default function AutomationCenter() {
           </label>
         </div>
       )}
+      <div id="automation-content" className="scroll-mt-4" />
       {tab === "review" && (
         <>
           <div className="card space-y-4">
@@ -1226,12 +1264,12 @@ export default function AutomationCenter() {
       {tab === "queue" && (
         <>
           <label className="block max-w-xs">
-            <span className="label">Filtrar por bot</span>
+            <span className="label">Filtrar por bot ou número</span>
             <select
               value={queueBotFilter}
               onChange={(e) => setQueueBotFilter(e.target.value)}
             >
-              <option value="">Todos os bots</option>
+              <option value="">Todos os bots e números</option>
               {bots.data?.map((bot) => (
                 <option key={bot.id} value={bot.id}>
                   {bot.name}
@@ -1243,7 +1281,7 @@ export default function AutomationCenter() {
             <span className="label">Status</span>
             <select value={status} onChange={(e) => setStatus(e.target.value)}>
               <option value="">Todos</option>
-              <option value="scheduled">Agendadas para o futuro</option>
+              <option value="scheduled">Agendadas para o futuro</option><option value="affiliate_expired">Ofertas expiradas</option><option value="ready">Prontas</option><option value="rules">Aguardando regras</option>
               {Object.entries(statusName).map(([value, label]) => (
                 <option key={value} value={value}>
                   {label}
@@ -1251,12 +1289,24 @@ export default function AutomationCenter() {
               ))}
             </select>
           </label>
+          {status === "affiliate_expired" && <div className="space-y-2">
+            <button type="button" className="btn-secondary"
+              disabled={clearExpired.isPending || !queue.data?.some(item => item.affiliate_expired && ["pending", "failed"].includes(item.status))}
+              onClick={() => {
+                if (window.confirm("Limpar todas as ofertas expiradas da sua fila, incluindo as ocultas pelos filtros? As publicações pendentes ou com falha serão canceladas. O histórico de envios será preservado.")) clearExpired.mutate();
+              }}>
+              {clearExpired.isPending ? "Limpando..." : "Limpar ofertas expiradas"}
+            </button>
+            <p className="muted text-sm">Limpa todas as ofertas expiradas do Telegram e WhatsApp, incluindo as ocultas pelos filtros.</p>
+            {clearExpired.isSuccess && <p role="status" className="status-ok">Limpeza concluída: {clearExpired.data.cleared} publicação(ões) cancelada(s).</p>}
+          </div>}
+          {status === "processing" && <p className="card text-sm">Estes itens estão sendo enviados ou aguardam confirmação. Quando houver envio sem confirmação, confira a mensagem no grupo e informe o resultado no item. Para WhatsApp, abra os detalhes em Logs.</p>}
           {queue.isLoading && <p>Carregando fila...</p>}
-          {[ ["scheduled", "Programadas"], ["pending", "Aguardando"], ["processing", "Enviando"], ["completed", "Concluídas"], ["failed", "Com erro"], ["cancelled", "Canceladas"] ].map(([stage, label]) => {
+          {[ ["scheduled", "Programadas"], ["pending", "Aguardando"], ["processing", "Em andamento"], ["completed", "Enviados"], ["failed", "Com erro"], ["cancelled", "Canceladas"] ].map(([stage, label]) => {
             const stageItems = publications.filter(item => (item.status === "pending" && item.scheduled_for && new Date(item.scheduled_for) > new Date() ? "scheduled" : item.status) === stage);
             return stageItems.length > 0 && <section key={stage} className="space-y-3"><h2 className="font-bold">{label} ({stageItems.length})</h2>{stageItems.map((item) => (
-            <QueueCard
-              key={`${item.id}:${item.message_text}:${item.priority}:${item.status}:${item.scheduled_for}:${item.expires_at}:${item.destination_id}`}
+            item.channel === "whatsapp" ? <WhatsAppQueueCard key={`${item.id}:${item.affiliate_generated_at}:${item.message_text}`} item={item} refresh={refresh}/> : <QueueCard
+              key={`${item.id}:${item.affiliate_generated_at}:${item.message_text}:${item.priority}:${item.status}:${item.scheduled_for}:${item.expires_at}:${item.destination_id}`}
               bots={bots.data ?? []}
               groups={groups.data ?? []}
               item={item}
@@ -1284,4 +1334,10 @@ export default function AutomationCenter() {
         ))}
     </div>
   );
+}
+
+
+function WhatsAppQueueCard({item, refresh}: {item: Queue; refresh: () => void}) {
+  const action = useMutation({mutationFn: (action: string) => { if (action === "send" && item.affiliate_expired) throw new Error("Atualize o link expirado antes de enviar."); return api(`/whatsapp/queue/${item.id}/action`, {method: "POST", body: JSON.stringify({action})}); }, onSuccess: refresh});
+  return <article className="card space-y-3"><h3 className="font-bold">{item.title}</h3><p>{item.bot_name} · {item.destination}</p><AffiliateLinkControl item={item} refresh={refresh}/><p className="whitespace-pre-wrap text-sm">{item.message_text}</p><p className="muted text-sm">{statusName[item.status] ?? item.status} · {delayLabels[item.delay_reason ?? ""] ?? ""}</p>{item.error && <p role="alert">{item.error}</p>}{action.error && <p role="alert">{action.error.message}</p>}<div className="flex gap-3">{item.status === "pending" && <><button className="btn" disabled={action.isPending || item.affiliate_expired} onClick={() => action.mutate("send")}>Postar agora</button><button className="btn-secondary" disabled={action.isPending} onClick={() => action.mutate("cancel")}>Cancelar</button></>}{item.status === "failed" && <button className="btn-secondary" disabled={action.isPending} onClick={() => action.mutate("retry")}>Tentar novamente</button>}<Link className="btn-secondary" href="/logs?source=whatsapp">Ver detalhes e conferir envio</Link></div></article>;
 }

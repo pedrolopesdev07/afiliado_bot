@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 from app.api.deps import current_user
 from app.db.base import (
     Offer,
+    Product,
     User,
     WhatsAppAccount,
     WhatsAppDestination,
@@ -17,6 +18,7 @@ from app.db.base import (
     WhatsAppPublication,
 )
 from app.db.session import get_session
+from app.services.affiliate_lifetime import require_valid_link
 from app.services.queue_diagnostics import aware
 from app.services.whatsapp import account_stats, bridge, eligibility, send_now, sync_connection
 
@@ -149,7 +151,22 @@ async def sync_groups(identity: UUID, user=Depends(current_user), session=Depend
 async def destinations(user=Depends(current_user), session=Depends(get_session)):
     rows = (await session.scalars(select(WhatsAppDestination).where(WhatsAppDestination.user_id == user.id,
                                                                   WhatsAppDestination.active.is_(True)))).all()
-    return [{"id": d.id, "account_id": d.account_id, "group_id": d.group_id, "name": d.name} for d in rows]
+    return [{"id": d.id, "account_id": d.account_id, "group_id": d.group_id, "name": d.name, "selected": d.selected} for d in rows]
+
+
+class SelectionIn(BaseModel):
+    selected: bool
+
+
+@router.patch("/destinations/{identity}")
+async def select_destination(identity: UUID, data: SelectionIn, user=Depends(current_user), session=Depends(get_session)):
+    row = await session.scalar(select(WhatsAppDestination).where(
+        WhatsAppDestination.id == identity, WhatsAppDestination.user_id == user.id))
+    if not row:
+        raise HTTPException(404, "Grupo não encontrado.")
+    row.selected = data.selected
+    await session.commit()
+    return {"saved": True}
 
 
 class PlanIn(BaseModel):
@@ -172,6 +189,7 @@ async def make_plan(data, user, session):
                                  .options(selectinload(Offer.product)))
     if not offer:
         raise HTTPException(404, "Oferta não encontrada.")
+    require_valid_link(offer, offer.product.marketplace)
     rows = (await session.execute(select(WhatsAppDestination, WhatsAppAccount)
         .join(WhatsAppAccount, WhatsAppAccount.id == WhatsAppDestination.account_id)
         .where(WhatsAppDestination.user_id == user.id, WhatsAppDestination.active.is_(True),
@@ -232,14 +250,18 @@ async def enqueue(data: PlanIn, user=Depends(current_user), session=Depends(get_
 
 @router.get("/queue")
 async def queue(user=Depends(current_user), session=Depends(get_session)):
-    rows = (await session.execute(select(WhatsAppPublication, WhatsAppAccount.nickname, WhatsAppDestination.name)
+    rows = (await session.execute(select(WhatsAppPublication, WhatsAppAccount.nickname, WhatsAppDestination.name, Offer, Product.title)
         .join(WhatsAppAccount, WhatsAppAccount.id == WhatsAppPublication.account_id)
         .join(WhatsAppDestination, WhatsAppDestination.id == WhatsAppPublication.destination_id)
+        .join(Offer, Offer.id == WhatsAppPublication.offer_id)
+        .join(Product, Product.id == Offer.product_id)
         .where(WhatsAppPublication.user_id == user.id).order_by(WhatsAppPublication.created_at.desc()).limit(100))).all()
     return [{"id": p.id, "offer_id": p.offer_id, "account": account, "destination": dest, "text": p.text,
+             "name": title, "value": offer.price_snapshot, "mined_at": offer.created_at,
+             "potential_return": offer.estimated_direct_commission,
              "status": p.status, "error": p.error, "scheduled_for": p.scheduled_for, "sent_at": p.sent_at,
              "can_resolve": bool(p.status == "processing" and p.started_at and aware(p.started_at) <= datetime.now(UTC) - timedelta(minutes=5))}
-            for p, account, dest in rows]
+            for p, account, dest, offer, title in rows]
 
 
 class ActionIn(BaseModel):
@@ -274,7 +296,8 @@ async def action(identity: UUID, data: ActionIn, user=Depends(current_user), ses
         # A new bridge id is required for a new explicit attempt. Keep previous attempt for audit.
         new = WhatsAppPublication(user_id=user.id, account_id=row.account_id, destination_id=row.destination_id,
             group_id=row.group_id, offer_id=row.offer_id, request_key=str(uuid4()), text=row.text,
-            scheduled_for=max(aware(row.scheduled_for), datetime.now(UTC)))
+            scheduled_for=max(aware(row.scheduled_for), datetime.now(UTC)),
+            candidate_id=row.candidate_id, expires_at=row.expires_at, priority=row.priority)
         row.status = "retried"
         session.add(new)
     else:

@@ -43,6 +43,7 @@ from app.services.automation import (
     promote_candidate,
     scan_rule,
 )
+from app.services.automation_destinations import selected_destinations
 from app.services.commissions import estimate_commission
 from app.services.marketplaces import NormalizedProduct
 from app.services.publication_planning import plan_candidate_queue, resolve_plan
@@ -451,6 +452,7 @@ async def run_enabled_rules(
                                         destination_ids=data.destination_ids)
         await session.commit()
         for candidate in selected:
+            sent += await send_whatsapp_candidate(session, candidate.id, user.id)
             sent += await process_publication_queue(session, user_id=user.id,
                                                      candidate_id=candidate.id, force=True)
     elif not force_review:
@@ -588,12 +590,7 @@ async def approve_candidates_bulk(
         if data.send_now and data.plan.mode != "queue":
             raise HTTPException(422, "Escolha agendar ou postar agora.")
     destination_ids = list(dict.fromkeys(data.destination_ids))
-    destinations = (await session.scalars(select(TelegramDestination).where(
-        TelegramDestination.user_id == user.id,
-        TelegramDestination.active.is_(True),
-        TelegramDestination.bot_can_post.is_(True),
-        TelegramDestination.id.in_(destination_ids),
-    ))).all()
+    destinations = await selected_destinations(session, user.id, destination_ids)
     if len(destinations) != len(destination_ids):
         raise HTTPException(
             422,
@@ -621,6 +618,7 @@ async def approve_candidates_bulk(
     sent = 0
     if data.send_now:
         for candidate_id in unique_ids:
+            sent += await send_whatsapp_candidate(session, candidate_id, user.id)
             sent += await process_publication_queue(
                 session, user_id=user.id, candidate_id=candidate_id, force=True, limit=50
             )
@@ -651,12 +649,7 @@ async def approve_candidate(
     if not data.send_now and not (data.affiliate_url or item.affiliate_url):
         raise HTTPException(422, "Complete o link afiliado antes de adicionar à fila.")
     destination_ids = list(dict.fromkeys(data.destination_ids))
-    destinations = (await session.scalars(select(TelegramDestination).where(
-        TelegramDestination.user_id == user.id,
-        TelegramDestination.active.is_(True),
-        TelegramDestination.bot_can_post.is_(True),
-        TelegramDestination.id.in_(destination_ids),
-    ))).all()
+    destinations = await selected_destinations(session, user.id, destination_ids)
     if len(destinations) != len(destination_ids):
         raise HTTPException(
             422,
@@ -671,6 +664,8 @@ async def approve_candidate(
     await session.commit()
     if data.send_now:
         await process_publication_queue(session, user_id=user.id, candidate_id=item.id, force=True)
+    if data.send_now:
+        await send_whatsapp_candidate(session, item.id, user.id)
     await session.refresh(offer, ["product"])
     return offer
 
@@ -780,3 +775,14 @@ async def automation_status(
             "details": event.details, "created_at": event.created_at,
         } for event in errors],
     }
+
+
+async def send_whatsapp_candidate(session, candidate_id, user_id):
+    from app.db.base import WhatsAppPublication
+    from app.services.whatsapp import send_now
+    ids = (await session.scalars(select(WhatsAppPublication.id).where(
+        WhatsAppPublication.candidate_id == candidate_id, WhatsAppPublication.user_id == user_id,
+        WhatsAppPublication.status == "pending"))).all()
+    for identity in ids:
+        await send_now(session, identity, user_id)
+    return len(ids)

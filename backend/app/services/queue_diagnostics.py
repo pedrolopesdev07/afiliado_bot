@@ -3,6 +3,8 @@ from datetime import UTC, datetime, timedelta
 from random import Random
 from zoneinfo import ZoneInfo
 
+from app.services.publication_planning import random_slot
+
 
 def aware(value):
     return value.replace(tzinfo=UTC) if value and value.tzinfo is None else value
@@ -40,11 +42,14 @@ def diagnose(q, settings, policy, bot, dest, history, product, now=None):
     else:
         group_posts = [h for h in history if h.destination_id == q.destination_id]
         last = max((aware(h.sent_at) for h in group_posts), default=None)
+        slot = random_slot(policy, q.destination_id, now, last, aware(q.created_at), settings)
+        if slot and slot > now:
+            reason, eligible = "rhythm", slot
         if last:
             interval = Random(f"{q.destination_id}:{last.isoformat()}").randint(
                 settings.minimum_interval_minutes, max(settings.minimum_interval_minutes, settings.maximum_interval_minutes))
             if last + timedelta(minutes=interval) > now:
-                reason, eligible = "rhythm", last + timedelta(minutes=interval)
+                reason, eligible = "rhythm", max(last + timedelta(minutes=interval), eligible or now)
         bot_posts = [aware(h.sent_at) for h in history if h.bot_id == q.bot_id]
         hourly = sorted(t for t in bot_posts if t >= now - timedelta(hours=1))
         if reason is None and len(hourly) >= settings.hourly_limit:

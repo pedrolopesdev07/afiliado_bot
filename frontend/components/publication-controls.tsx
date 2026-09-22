@@ -2,7 +2,7 @@
 
 import { DestinationPicker } from "@/components/destination-picker";
 
-export type BotChoice = { id: string; name: string; active: boolean };
+export type BotChoice = { id: string; name: string; active: boolean; channel?: "whatsapp" };
 export type GroupChoice = {
   id: string;
   bot_id: string;
@@ -10,10 +10,17 @@ export type GroupChoice = {
   bot_can_post: boolean;
 };
 export type RhythmProfile = {
+  random_mode?: "interval" | "hour" | "day"; random_posts?: number;
   name: string; min: number; max: number; hour: number; day: number;
   start: number; end: number; weekdays: number[]; repeat: number; all_day: boolean;
 };
 export type PublicationPolicy = {
+  random_mode?: "interval" | "hour" | "day";
+  random_posts?: number;
+  typing_enabled?: boolean;
+  typing_random?: boolean;
+  typing_min_seconds?: number;
+  typing_max_seconds?: number;
   rhythm_profiles?: RhythmProfile[];
   bot_id: string | null;
   destination_ids: string[];
@@ -183,7 +190,7 @@ export function PlanFields({
         O agendamento é para um único envio, a partir do horário escolhido,
         respeitando os dias permitidos, a pausa e os limites da automação.
         “Postar agora” antecipa o envio. O prazo de retirada é um controle seu,
-        separado da janela de comissão.
+        separado da validade do link afiliado.
       </p>
     </fieldset>
   );
@@ -205,63 +212,30 @@ export function BotGroups({
   return (
     <div className="space-y-3">
       <label className="block">
-        <span className="label">Bot que vai publicar</span>
+        <span className="label">Bot ou número que vai publicar</span>
         <select value={botId} onChange={(e) => onChange(e.target.value, [])}>
-          <option value="">Escolha um bot</option>
+          <option value="">Todos os canais — Telegram e WhatsApp</option>
           {bots
             .filter((bot) => bot.active)
             .map((bot) => (
               <option key={bot.id} value={bot.id}>
-                {bot.name}
+                {bot.name} - {bot.channel === "whatsapp" ? "WhatsApp" : "Telegram"}
               </option>
             ))}
         </select>
       </label>
-      {botId ? (
-        <DestinationPicker
-          destinations={groups.filter((group) => group.bot_id === botId)}
+      <DestinationPicker
+          destinations={groups.filter(group => (!botId || group.bot_id === botId) && bots.some(bot => bot.id === group.bot_id && bot.active)).map(group => ({
+            ...group, name: `${group.name} - ${bots.find(bot => bot.id === group.bot_id)?.channel === "whatsapp" ? "WhatsApp" : "Telegram"}`,
+          }))}
           selected={selected}
           onChange={(ids) => onChange(botId, ids)}
         />
-      ) : (
-        <p className="muted text-sm">
-          Selecione o bot para ver os grupos disponíveis para ele.
-        </p>
-      )}
+      <p className="muted text-sm">Em Todos os canais, selecione destinos do Telegram e WhatsApp para enviar a mesma oferta aos dois.</p>
     </div>
   );
 }
 
 export function CommissionReminder() {
-  return (
-    <details className="rounded-2xl border border-violet-400/20 bg-violet-500/5 p-4 text-sm">
-      <summary className="cursor-pointer font-semibold">
-        Lembrete de comissão: Mercado Livre 24h · Shopee 7 dias após o clique
-      </summary>
-      <p className="muted mt-3">
-        Essas são janelas de atribuição contadas após o clique do comprador, não
-        prazos de expiração do link desde a mineração ou postagem. A compra
-        precisa atender às regras do programa para gerar comissão. Confira
-        preços, estoque e condições antes de publicar ofertas antigas.
-      </p>
-      <div className="mt-3 flex flex-wrap gap-4">
-        <a
-          className="text-violet-400 underline"
-          href="https://www.mercadolivre.com.br/l/afiliados-janela-de-atribuicao"
-          target="_blank"
-          rel="noreferrer"
-        >
-          Regras do Mercado Livre
-        </a>
-        <a
-          className="text-violet-400 underline"
-          href="https://help.shopee.com.br/portal/10/article/163055-Como-funcionam-as-atribui%C3%A7%C3%B5es%3A-vendas-diretas-ou-indiretas"
-          target="_blank"
-          rel="noreferrer"
-        >
-          Regras da Shopee
-        </a>
-      </div>
-    </details>
-  );
+  return <p className="rounded-xl border border-[var(--line)] p-4 text-sm">Validade para publicação: Mercado Livre 24 horas e Shopee 7 dias a partir da geração do link. Informe a data real quando o link tiver sido gerado fora do painel. Links vencidos ficam bloqueados até serem atualizados.</p>;
 }

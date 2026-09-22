@@ -12,7 +12,6 @@ const links = [
   {href: "/offers/new", label: "Criar mensagem", icon: Sparkles},
   {href: "/offers", label: "Gerenciar Ofertas", icon: Tags},
   {href: "/automation", label: "Automação", icon: Zap},
-  {href: "/intelligence", label: "Assistente IA", icon: Sparkles},
   {href: "/whatsapp", label: "WhatsApp", icon: Send},
   {href: "/bots", label: "Meus bots", icon: Bot},
   {href: "/telegram", label: "Canais", icon: RadioTower},
@@ -71,6 +70,5 @@ export function Shell({children}: {children: React.ReactNode}) {
       </div>
     </aside>
     <main className="mx-auto min-w-0 w-full max-w-7xl flex-1 p-5 md:p-10 xl:p-14"><OfferNavigation/>{children}</main>
-    {path !== "/intelligence" && <Link href="/intelligence" aria-label="Abrir assistente IA" className="btn fixed bottom-5 right-5 z-40 rounded-full p-4 shadow-lg"><Sparkles size={20}/><span className="hidden sm:inline">Assistente</span></Link>}
   </div>;
 }

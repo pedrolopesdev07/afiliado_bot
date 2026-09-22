@@ -1,22 +1,4 @@
-# Assistente Gemini e WhatsApp
-
-## Uso
-
-Abra **Assistente IA** (`/intelligence`) para conversar sobre estratégia, fila e operação.
-O backend coleta dados apenas da conta autenticada e inclui as últimas mensagens da conversa.
-O histórico fica salvo no servidor e pode ser apagado. O assistente não executa publicações
-nem altera limites. Em **Criar mensagem**, **Revisar** e **Publicação**, **Sugerir com IA**
-apresenta três alternativas; aplicar uma delas preenche a edição para revisão/salvamento.
-**Explicar com IA** consulta o diagnóstico real de um item da fila.
-
-**Pesquisar atualidades** faz uma consulta com Google Search e apresenta fontes. Essa
-etapa recebe somente a pergunta, sem o contexto operacional; em seguida, outra chamada
-combina a pesquisa com os dados da conta. Perguntas não devem conter segredos.
-As chamadas consomem a cota do projeto Gemini. Indisponibilidade/cota esgotada não altera
-ofertas ou filas. Não há fallback silencioso para outro modelo.
-
-Não existem dados de cliques, conversões ou receita no sistema. A análise usa publicações,
-filas e histórico de números; não deve apresentar CTR ou lucro como observados.
+# WhatsApp
 
 ## WhatsApp por Baileys
 
@@ -55,9 +37,6 @@ Não é possível prever a vida útil de um número. Baileys usa WhatsApp Web e 
 Em `backend/.env` (ignorado pelo Git):
 
 ```dotenv
-GEMINI_API_KEY=sua-chave
-GEMINI_MODEL=gemini-3.8-flash
-GEMINI_TIMEOUT_SECONDS=45
 WHATSAPP_BRIDGE_URL=http://whatsapp:3100
 WHATSAPP_BRIDGE_TOKEN=segredo-aleatorio-com-pelo-menos-32-caracteres
 WHATSAPP_SESSION_ENCRYPTION_KEY=64-caracteres-hexadecimais
@@ -85,11 +64,9 @@ dentro de `whatsapp-bridge`, usando `WHATSAPP_BRIDGE_URL=http://localhost:3100` 
 - Backend: `python -m pytest -q` e `python -m ruff check .`.
 - Frontend: `npm test` e `npm run build`.
 - Bridge: `npm ci` e `npm test`.
-- Os testes usam Gemini/WhatsApp simulados, verificam isolamento, limites, idempotência,
+- Os testes usam WhatsApp simulado, verificam isolamento, limites, idempotência,
   reserva persistida antes do envio, resultado incerto e criptografia de sessão.
 - Pareamento e entrega em grupo real precisam de um número conectado pelo usuário.
 - Testes SQLite não comprovam comportamento de locks concorrentes no PostgreSQL.
 
-Referências: [Gemini](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash),
-[Google Search](https://ai.google.dev/gemini-api/docs/generate-content/google-search),
 [Baileys](https://github.com/WhiskeySockets/Baileys).

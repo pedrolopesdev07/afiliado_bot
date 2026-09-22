@@ -1,5 +1,6 @@
 """Independent WhatsApp delivery; unknown outcomes are never retried automatically."""
 from datetime import UTC, datetime, timedelta
+from random import Random, SystemRandom
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -7,7 +8,17 @@ from fastapi import HTTPException
 from sqlalchemy import or_, select
 
 from app.core.config import get_settings
-from app.db.base import WhatsAppAccount, WhatsAppEvent, WhatsAppPublication
+from app.db.base import (
+    AutomationSettings,
+    Offer,
+    Product,
+    WhatsAppAccount,
+    WhatsAppDestination,
+    WhatsAppEvent,
+    WhatsAppPublication,
+)
+from app.services.affiliate_lifetime import lifetime, require_valid_link
+from app.services.publication_planning import PublicationPolicy, random_slot
 from app.services.queue_diagnostics import aware
 
 
@@ -111,25 +122,38 @@ async def process_queue(session):
         if eligibility(account, stats):
             await session.commit()
             continue
-        row = await session.scalar(select(WhatsAppPublication).where(
+        rows = (await session.scalars(select(WhatsAppPublication).where(
             WhatsAppPublication.account_id == identity, WhatsAppPublication.status == "pending",
             WhatsAppPublication.scheduled_for <= datetime.now(UTC))
-            .order_by(WhatsAppPublication.scheduled_for, WhatsAppPublication.created_at)
-            .with_for_update(skip_locked=True).limit(1))
-        if not row:
-            await session.commit()
-            continue
-        await deliver(session, account, row)
-        processed += 1
+            .order_by(WhatsAppPublication.priority.desc(), WhatsAppPublication.scheduled_for, WhatsAppPublication.created_at)
+            .with_for_update(skip_locked=True))).all()
+        for row in rows:
+            reason, _ = await automation_delay(session, account, row)
+            if reason == "expired":
+                row.status, row.error = "cancelled", "Prazo encerrado."
+            if reason != "ready":
+                continue
+            await deliver(session, account, row)
+            processed += 1
+            break
+        await session.commit()
     return processed
 
 
 async def deliver(session, account, row):
+    offer = await session.get(Offer, row.offer_id)
+    product = await session.get(Product, offer.product_id)
+    require_valid_link(offer, product.marketplace)
+    settings = await session.scalar(select(AutomationSettings).where(AutomationSettings.user_id == account.user_id))
+    policy = PublicationPolicy.model_validate(settings.publication_policy or {}) if settings else PublicationPolicy()
+    delay = (SystemRandom().randint(policy.typing_min_seconds, policy.typing_max_seconds)
+             if policy.typing_random else policy.typing_min_seconds) if policy.typing_enabled else 0
     row.status, row.started_at = "processing", datetime.now(UTC)
     await session.commit()
     try:
         result = await bridge("POST", f"/accounts/{account.id}/send",
-                              {"id": str(row.id), "group_id": row.group_id, "text": row.text})
+                              {"id": str(row.id), "group_id": row.group_id, "text": row.text,
+                               "image_url": product.image_url, "typing_seconds": delay})
     except HTTPException:
         row.error = "Resultado incerto. Confira o grupo antes de resolver a tentativa."
     else:
@@ -155,6 +179,11 @@ async def send_now(session, identity, user_id):
         .with_for_update().execution_options(populate_existing=True))
     if not account or row.status != "pending":
         raise HTTPException(409, "Somente publica??es aguardando podem ser enviadas agora.")
+    destination = await session.get(WhatsAppDestination, row.destination_id)
+    if not destination or not destination.active or (row.candidate_id and not destination.selected):
+        raise HTTPException(409, "Selecione um grupo ativo antes de publicar.")
+    if row.expires_at and aware(row.expires_at) <= datetime.now(UTC):
+        raise HTTPException(409, "O prazo desta publicação já encerrou.")
     if await session.scalar(select(WhatsAppPublication.id).where(
         WhatsAppPublication.account_id == account_id, WhatsAppPublication.status == "processing").limit(1)):
         raise HTTPException(409, "H? um envio em andamento ou sem confirma??o neste n?mero. Confira o grupo primeiro.")
@@ -165,3 +194,49 @@ async def send_now(session, identity, user_id):
         raise HTTPException(409, "O n?mero possui uma restri??o registrada. Aguarde sua libera??o.")
     await deliver(session, account, row)
     return {"saved": True, "status": row.status}
+
+
+async def automation_delay(session, account, row, now=None):
+    now = now or datetime.now(UTC)
+    offer = await session.get(Offer, row.offer_id)
+    product = await session.get(Product, offer.product_id)
+    if lifetime(offer, product.marketplace, now)["affiliate_expired"]:
+        return "affiliate_expired", None
+    settings = await session.scalar(select(AutomationSettings).where(AutomationSettings.user_id == account.user_id))
+    policy = PublicationPolicy.model_validate(settings.publication_policy or {}) if settings else PublicationPolicy()
+    if row.expires_at and aware(row.expires_at) <= now or (policy.max_queue_age_hours and
+            aware(row.created_at) + timedelta(hours=policy.max_queue_age_hours) <= now):
+        return "expired", None
+    dest = await session.get(WhatsAppDestination, row.destination_id)
+    if not dest or not dest.active or (row.candidate_id and not dest.selected):
+        return "destination", None
+    if settings and not settings.enabled:
+        return "paused", None
+    if aware(row.scheduled_for) > now:
+        return "scheduled", aware(row.scheduled_for)
+    local = now.astimezone(ZoneInfo("America/Sao_Paulo"))
+    if local.weekday() not in policy.allowed_weekdays:
+        return "weekday", None
+    if settings and not settings.run_all_day:
+        minute, start, end = local.hour * 60 + local.minute, settings.allowed_start_minute, settings.allowed_end_minute
+        if not (start <= minute < end if start <= end else minute >= start or minute < end):
+            return "hours", None
+    history = (await session.scalars(select(WhatsAppPublication).where(
+        WhatsAppPublication.account_id == account.id, WhatsAppPublication.started_at.is_not(None)))).all()
+    group_history = [aware(p.started_at) for p in history if p.destination_id == row.destination_id]
+    last = max(group_history, default=None)
+    slot = random_slot(policy, row.destination_id, now, last, aware(row.created_at), settings)
+    if slot and slot > now:
+        return "rhythm", slot
+    if settings and last:
+        interval = Random(f"{row.destination_id}:{last.isoformat()}").randint(
+            settings.minimum_interval_minutes, max(settings.minimum_interval_minutes, settings.maximum_interval_minutes))
+        if last + timedelta(minutes=interval) > now:
+            return "rhythm", last + timedelta(minutes=interval)
+    if settings and sum(aware(p.started_at) >= now - timedelta(hours=1) for p in history) >= settings.hourly_limit:
+        return "hourly", None
+    if policy.daily_limit and sum(aware(p.started_at) >= local.replace(hour=0, minute=0, second=0, microsecond=0) for p in history) >= policy.daily_limit:
+        return "daily", None
+    if eligibility(account, await account_stats(session, account, now), now):
+        return "destination", None
+    return "ready", None

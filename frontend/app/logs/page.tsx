@@ -14,6 +14,9 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "@/lib/api";
 import { PurpleSelect } from "@/components/purple-select";
 
+import TaskMaintenance from "@/components/task-maintenance";
+import WhatsAppOfferLogs from "@/components/whatsapp-offer-logs";
+
 type OfferLog = {
   id: string;
   name: string;
@@ -48,7 +51,12 @@ const localDate = (value: string) => {
 };
 
 export default function Logs() {
+  const [source, setSource] = useState("all");
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("source") === "whatsapp") setSource("whatsapp");
+  }, []);
   const logs = useQuery({
+    enabled: source !== "whatsapp",
     queryKey: ["logs"],
     queryFn: () => api<OfferLog[]>("/logs"),
     refetchInterval: 3000,
@@ -166,9 +174,20 @@ export default function Logs() {
 
   return (
     <>
+      <h1 className="mb-5 text-3xl font-black">Logs</h1>
+      <TaskMaintenance/>
+      <section className="card mb-6">
+        <label><span className="label">Informações dos logs</span><PurpleSelect ariaLabel="Filtrar origem dos logs" value={source} onChange={setSource} options={[
+          {value: "all", label: "Todas as informações"},
+          {value: "offers", label: "Ofertas mineradas e Telegram"},
+          {value: "whatsapp", label: "Ofertas do WhatsApp"},
+        ]}/></label>
+      </section>
+      {source !== "offers" && <div className="mb-7"><WhatsAppOfferLogs/></div>}
+      {source !== "whatsapp" && <>
       <div className="mb-7">
         <p className="eyebrow">Histórico de ofertas</p>
-        <h1 className="mt-2 text-3xl font-black">Logs</h1>
+        <h2 className="mt-2 text-xl font-bold">Ofertas mineradas e Telegram</h2>
         <p className="muted mt-2">
           Consulte todas as ofertas mineradas e acompanhe suas publicações.
         </p>
@@ -464,6 +483,7 @@ export default function Logs() {
             Nenhuma oferta encontrada com os filtros informados.
           </div>
         ))}
+      </>}
     </>
   );
 }

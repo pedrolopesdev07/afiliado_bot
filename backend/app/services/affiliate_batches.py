@@ -255,6 +255,7 @@ async def process_batch(
             )
         )
     for item, link in zip(items, links, strict=True):
+        candidate = by_id[item.candidate_id]
         snap = item.snapshot
         product = products[item.id]
         copy_data = SimpleNamespace(
@@ -271,6 +272,8 @@ async def process_batch(
             user_id=user_id,
             product_id=product.id,
             affiliate_url=link,
+            affiliate_generated_at=candidate.affiliate_generated_at if candidate.affiliate_url == link else None,
+            affiliate_registered_at=(candidate.affiliate_registered_at or candidate.created_at) if candidate.affiliate_url == link else datetime.now(UTC),
             price_snapshot=copy_data.price,
             original_price_snapshot=copy_data.original_price,
             discount_snapshot=copy_data.discount_percentage,
@@ -280,7 +283,9 @@ async def process_batch(
         session.add(offer)
         await session.flush()
         item.affiliate_url, item.offer_id = link, offer.id
-        candidate = by_id[item.candidate_id]
+        if candidate.affiliate_url != link:
+            candidate.affiliate_generated_at = None
+            candidate.affiliate_registered_at = datetime.now(UTC)
         candidate.affiliate_url = link
         if candidate.status not in (CandidateStatus.queued, CandidateStatus.published):
             candidate.status = CandidateStatus.approved

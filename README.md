@@ -28,12 +28,18 @@ O sistema já oferece cadastro manual, captura pela extensão do Mercado Livre, 
 
 Veja [arquitetura](docs/ARCHITECTURE.md) e [roadmap](docs/ROADMAP.md).
 
-## Assistente Gemini e WhatsApp
+## WhatsApp e validade dos links
 
-O menu **Assistente IA** reúne chat contextual, estratégia e pesquisa de atualidades com fontes.
-**Sugerir com IA** está disponível na criação, revisão e fila de ofertas. **WhatsApp** permite
-conectar até quatro números por QR com Baileys, sincronizar grupos e distribuir publicações
-em uma fila independente. Veja [configuração, uso e limites](docs/ASSISTENTE_WHATSAPP.md).
+O menu **WhatsApp** permite conectar números, selecionar grupos e publicar ofertas.
+Veja [configuração, uso e limites](docs/WHATSAPP.md).
+
+A política de publicação bloqueia links após 24 horas no Mercado Livre e 7 dias na Shopee,
+contadas da geração informada pelo usuário. São prazos operacionais configurados no painel,
+não uma verificação da validade real no marketplace. Datas desconhecidas usam o cadastro
+como estimativa, identificada na tela. Aprovar ou reagendar não renova a validade.
+No dashboard, **Ofertas expiradas** abre a fila filtrada, onde é possível atualizar link,
+data de geração e mensagem, ou cancelar o envio. A contagem considera ofertas distintas
+pendentes/com falha, independentemente do período das métricas de envios.
 
 ## Mercado Livre pela extensão
 
