@@ -76,6 +76,7 @@ const marketplaceName = (value: string) =>
     : value === "shopee"
       ? "Shopee"
       : "Manual";
+const queueKey = (item: Queue) => `${item.channel ?? "telegram"}:${item.id}`;
 const statusName: Record<string, string> = {
   pending: "Aguardando envio",
   processing: "Em andamento",
@@ -969,6 +970,7 @@ export default function AutomationCenter() {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("");
   const [queueBotFilter, setQueueBotFilter] = useState("");
+  const [selectedQueue, setSelectedQueue] = useState<string[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [destinations, setDestinations] = useState<string[]>([]);
   const [botId, setBotId] = useState("");
@@ -1028,6 +1030,15 @@ export default function AutomationCenter() {
     mutationFn: () => api<{ cleared: number }>("/automation/publication-queue/clear-expired", { method: "POST" }),
     onSuccess: refresh,
   });
+  const clearPending = useMutation({
+    mutationFn: (items: Queue[] | null) => api<{ cleared: number }>("/automation/publication-queue/clear-pending", {
+      method: "POST",
+      body: JSON.stringify(items === null ? { all_pending: true } : {
+        items: items.map(item => ({ id: item.id, channel: item.channel ?? "telegram" })),
+      }),
+    }),
+    onSuccess: () => { setSelectedQueue([]); refresh(); },
+  });
   const selectedIds = selected.filter((id) =>
     candidates.data?.some((item) => item.id === id && validReview(item)) && !dirtyReviews.current.has(id),
   );
@@ -1066,6 +1077,9 @@ export default function AutomationCenter() {
             : status === "rules" ? item.status === "pending" && item.delay_reason !== "ready" && item.delay_reason !== "scheduled"
             : item.status === status)),
     ) ?? [];
+  const pendingVisible = publications.filter(item => item.status === "pending");
+  const selectedPending = pendingVisible.filter(item => selectedQueue.includes(queueKey(item)));
+  const pendingCount = queue.data?.filter(item => item.status === "pending").length ?? 0;
   const error =
     candidates.error ||
     queue.error ||
@@ -1073,7 +1087,7 @@ export default function AutomationCenter() {
     bots.error ||
     groups.error ||
     bulk.error ||
-    clear.error || clearExpired.error;
+    clear.error || clearExpired.error || clearPending.error;
   return (
     <div className="space-y-6">
       <header>
@@ -1289,6 +1303,24 @@ export default function AutomationCenter() {
               ))}
             </select>
           </label>
+          <div className="card space-y-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <button type="button" className="btn-secondary" disabled={clearPending.isPending || !pendingVisible.length}
+                onClick={() => setSelectedQueue(pendingVisible.map(queueKey))}>Selecionar aguardando neste filtro</button>
+              <button type="button" className="btn-secondary" disabled={clearPending.isPending || !selectedQueue.length}
+                onClick={() => setSelectedQueue([])}>Desmarcar</button>
+              <button type="button" className="btn-danger" disabled={clearPending.isPending || !selectedPending.length}
+                onClick={() => {
+                  if (window.confirm(`Cancelar ${selectedPending.length} publicação(ões) selecionada(s)?`)) clearPending.mutate(selectedPending);
+                }}>Limpar selecionadas ({selectedPending.length})</button>
+              <button type="button" className="btn-danger inline-flex items-center gap-2" disabled={clearPending.isPending || queue.isFetching || !pendingCount}
+                onClick={() => {
+                  if (window.confirm("Cancelar TODAS as publicações aguardando, incluindo agendadas e ocultas pelos filtros, no Telegram e WhatsApp?")) clearPending.mutate(null);
+                }}><Trash2 size={16} />{clearPending.isPending ? "Limpando..." : "Limpar toda a fila"}</button>
+            </div>
+            <p className="muted text-sm">A limpeza cancela ofertas aguardando, incluindo agendadas. Limpar toda a fila também inclui ofertas ocultas pelos filtros. Envios em andamento e histórico são preservados.</p>
+            {clearPending.isSuccess && <p role="status" className="status-ok">{clearPending.data.cleared} publicação(ões) cancelada(s).</p>}
+          </div>
           {status === "affiliate_expired" && <div className="space-y-2">
             <button type="button" className="btn-secondary"
               disabled={clearExpired.isPending || !queue.data?.some(item => item.affiliate_expired && ["pending", "failed"].includes(item.status))}
@@ -1305,13 +1337,21 @@ export default function AutomationCenter() {
           {[ ["scheduled", "Programadas"], ["pending", "Aguardando"], ["processing", "Em andamento"], ["completed", "Enviados"], ["failed", "Com erro"], ["cancelled", "Canceladas"] ].map(([stage, label]) => {
             const stageItems = publications.filter(item => (item.status === "pending" && item.scheduled_for && new Date(item.scheduled_for) > new Date() ? "scheduled" : item.status) === stage);
             return stageItems.length > 0 && <section key={stage} className="space-y-3"><h2 className="font-bold">{label} ({stageItems.length})</h2>{stageItems.map((item) => (
-            item.channel === "whatsapp" ? <WhatsAppQueueCard key={`${item.id}:${item.affiliate_generated_at}:${item.message_text}`} item={item} refresh={refresh}/> : <QueueCard
+            <div key={queueKey(item)} className="space-y-2">
+              {item.status === "pending" && <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" className="h-4 w-4" disabled={clearPending.isPending}
+                  checked={selectedQueue.includes(queueKey(item))}
+                  onChange={event => setSelectedQueue(ids => event.target.checked ? [...ids, queueKey(item)] : ids.filter(id => id !== queueKey(item)))} />
+                Selecionar {item.title}
+              </label>}
+            {item.channel === "whatsapp" ? <WhatsAppQueueCard key={`${item.id}:${item.affiliate_generated_at}:${item.message_text}`} item={item} refresh={refresh}/> : <QueueCard
               key={`${item.id}:${item.affiliate_generated_at}:${item.message_text}:${item.priority}:${item.status}:${item.scheduled_for}:${item.expires_at}:${item.destination_id}`}
               bots={bots.data ?? []}
               groups={groups.data ?? []}
               item={item}
               refresh={refresh}
-            />
+            />}
+            </div>
           ))}
           </section>; })}
           {!queue.isLoading && !queue.error && !publications.length && (

@@ -68,6 +68,39 @@ async def clear_expired_queue(user: User = Depends(current_user),
     return {"cleared": cleared}
 
 
+class QueueSelection(BaseModel):
+    channel: Literal["telegram", "whatsapp"]
+    id: UUID
+
+
+class ClearPendingQueue(BaseModel):
+    all_pending: bool = False
+    items: list[QueueSelection] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def require_scope(self):
+        if self.all_pending == bool(self.items):
+            raise ValueError("Escolha toda a fila ou uma lista de publicações.")
+        return self
+
+
+@router.post("/publication-queue/clear-pending")
+async def clear_pending_queue(data: ClearPendingQueue, user: User = Depends(current_user),
+                              session: AsyncSession = Depends(get_session)):
+    cleared = 0
+    for channel, model in (("telegram", PublicationQueue), ("whatsapp", WhatsAppPublication)):
+        statement = update(model).where(model.user_id == user.id, model.status == "pending")
+        if not data.all_pending:
+            ids = [item.id for item in data.items if item.channel == channel]
+            if not ids:
+                continue
+            statement = statement.where(model.id.in_(ids))
+        result = await session.execute(statement.values(status="cancelled").returning(model.id))
+        cleared += len(result.all())
+    await session.commit()
+    return {"cleared": cleared}
+
+
 class ReviewEdit(BaseModel):
     affiliate_generated_at: AffiliateGeneratedAt | None = None
     image_url: HttpUrl | None = Field(default=None, max_length=2048)
