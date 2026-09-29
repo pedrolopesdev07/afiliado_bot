@@ -11,6 +11,7 @@ from sqlalchemy.orm import selectinload
 from app.api.deps import current_user
 from app.api.v1.aliexpress import router as aliexpress_router
 from app.api.v1.automation import router as automation_router
+from app.api.v1.instagram import router as instagram_router
 from app.api.v1.link_imports import router as link_imports_router
 from app.api.v1.maintenance import router as maintenance_router
 from app.api.v1.mercado_livre import router as mercado_livre_router
@@ -63,6 +64,7 @@ router.include_router(aliexpress_router)
 router.include_router(link_imports_router)
 router.include_router(offer_workflow_router)
 router.include_router(whatsapp_router)
+router.include_router(instagram_router)
 
 
 @router.post("/auth/login", response_model=UserOut)

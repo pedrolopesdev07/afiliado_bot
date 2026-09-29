@@ -31,6 +31,67 @@ class TimestampMixin:
     )
 
 
+class InstagramAccount(Base, TimestampMixin):
+    __tablename__ = "instagram_accounts"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    ig_id: Mapped[str] = mapped_column(String(100), unique=True)
+    oauth_user_id: Mapped[str] = mapped_column(String(100))
+    username: Mapped[str] = mapped_column(String(150))
+    token_encrypted: Mapped[str] = mapped_column(Text)
+    token_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    token_refreshed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(30), default="connected")
+    error: Mapped[str | None] = mapped_column(Text)
+    last_webhook_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class InstagramOAuthState(Base):
+    __tablename__ = "instagram_oauth_states"
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class InstagramRule(Base, TimestampMixin):
+    __tablename__ = "instagram_rules"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("instagram_accounts.id"))
+    name: Mapped[str] = mapped_column(String(150))
+    media_id: Mapped[str] = mapped_column(String(100))
+    media_label: Mapped[str] = mapped_column(Text)
+    keywords: Mapped[list] = mapped_column(JSONB)
+    match_mode: Mapped[str] = mapped_column(String(20), default="word")
+    message_template: Mapped[str] = mapped_column(Text)
+    offer_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("offers.id"))
+    link_url: Mapped[str | None] = mapped_column(Text)
+    marketplace: Mapped[str] = mapped_column(String(50), default="manual")
+    affiliate_generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    active: Mapped[bool] = mapped_column(Boolean, default=False)
+    deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class InstagramReply(Base, TimestampMixin):
+    __tablename__ = "instagram_replies"
+    __table_args__ = (UniqueConstraint("account_id", "comment_id"),)
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("instagram_accounts.id"))
+    rule_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("instagram_rules.id"))
+    comment_id: Mapped[str] = mapped_column(String(100))
+    media_id: Mapped[str] = mapped_column(String(100))
+    comment_text: Mapped[str] = mapped_column(Text)
+    commenter_id: Mapped[str] = mapped_column(String(100))
+    status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
+    message_text: Mapped[str | None] = mapped_column(Text)
+    message_id: Mapped[str | None] = mapped_column(String(500))
+    error: Mapped[str | None] = mapped_column(Text)
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class OfferStatus(str, enum.Enum):
     draft = "draft"
     ready = "ready"

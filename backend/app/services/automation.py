@@ -359,6 +359,9 @@ async def scan_rule(
                 "estimated_coupon_commission": commission.coupon_value if commission else None,
             }
             if candidate:
+                # CSV imports belong to manual review, including explicit rejections.
+                if (candidate.discovery_metadata or {}).get("source") == "shopee_csv":
+                    continue
                 if candidate.affiliate_url:
                     values.pop("affiliate_url", None)
                     values["message_text"] = candidate.message_text

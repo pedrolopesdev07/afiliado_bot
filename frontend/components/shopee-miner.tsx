@@ -6,6 +6,7 @@ import { Filter, Play } from "lucide-react";
 import { api } from "@/lib/api";
 import { PurpleSelect } from "@/components/purple-select";
 import { DestinationPicker } from "@/components/destination-picker";
+import { ShopeeCsvImport } from "@/components/shopee-csv-import";
 
 type MarketplaceCategory = {
   id: string;
@@ -157,6 +158,7 @@ export default function ShopeeMiner() {
           </button>
         </div>
       </div>
+      <ShopeeCsvImport />
       <section className="card mb-6 space-y-4">
         <label>
           <span className="label">Destino das ofertas mineradas</span>

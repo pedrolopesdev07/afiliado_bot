@@ -130,7 +130,7 @@ function ReviewCard({
   });
   const [persisted, setPersisted] = useState(draft);
   const [imageFailed, setImageFailed] = useState(false);
-  const validImage = /^https?:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(draft.image_url) && draft.image_url.length <= 2048;
+  const validImage = !draft.image_url || (/^https?:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(draft.image_url) && draft.image_url.length <= 2048);
   useEffect(() => { setImageFailed(false); }, [draft.image_url]);
   const latest = useRef(draft);
   latest.current = draft;
@@ -147,7 +147,7 @@ function ReviewCard({
           body: JSON.stringify({ reason: "Descartado na automação" }),
         });
       const snapshot = { ...latest.current };
-      if (!/^https?:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(snapshot.image_url) || snapshot.image_url.length > 2048)
+      if (snapshot.image_url && (!/^https?:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(snapshot.image_url) || snapshot.image_url.length > 2048))
         throw new Error("Informe um link HTTP ou HTTPS válido para a foto.");
       await api(`/automation/review/${item.id}`, {
         method: "PATCH",
@@ -180,7 +180,7 @@ function ReviewCard({
   return (
     <article className="card grid gap-4 md:grid-cols-[112px_1fr]">
       <div className="space-y-2">
-      {validImage && !imageFailed ? <img
+      {draft.image_url && validImage && !imageFailed ? <img
         src={draft.image_url}
         alt={`Foto de ${draft.title}`}
         onError={() => setImageFailed(true)}
@@ -204,11 +204,11 @@ function ReviewCard({
         <details className="rounded-xl border border-[var(--line)] p-3">
           <summary className="cursor-pointer text-sm font-semibold">Editar foto do anúncio</summary>
           <label className="mt-3 block">
-            <span className="label">Link da foto</span>
+            <span className="label">Link da foto (opcional)</span>
             <input type="url" maxLength={2048} value={draft.image_url} placeholder="https://exemplo.com/foto.jpg"
               aria-invalid={!validImage} onChange={e => { action.reset(); setDraft({...draft, image_url: e.target.value}); }} />
           </label>
-          <p className="muted mt-2 text-xs">Cole o link público direto da imagem. A foto será usada ao publicar e a alteração será salva automaticamente.</p>
+          <p className="muted mt-2 text-xs">Cole o link público direto da imagem ou deixe vazio para publicar somente o texto. A alteração será salva automaticamente.</p>
           {!validImage && <p role="alert" className="status-warn mt-2 text-xs">Informe um link HTTP ou HTTPS válido.</p>}
           {imageFailed && <p role="status" className="status-warn mt-2 text-xs">Não foi possível carregar a prévia. Confira se o link abre a imagem sem login.</p>}
         </details>

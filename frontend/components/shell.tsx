@@ -3,7 +3,7 @@
 import Link from "next/link";
 import {usePathname} from "next/navigation";
 import {useEffect, useState} from "react";
-import {Bot, FileClock, LayoutDashboard, Moon, RadioTower, Send, Sparkles, Sun, Tags, Zap} from "lucide-react";
+import {Bot, FileClock, Instagram, LayoutDashboard, Moon, RadioTower, Send, Sparkles, Sun, Tags, Zap} from "lucide-react";
 
 import {OfferNavigation, isOfferPath} from "@/components/offer-navigation";
 
@@ -13,6 +13,7 @@ const links = [
   {href: "/offers", label: "Gerenciar Ofertas", icon: Tags},
   {href: "/automation", label: "Automação", icon: Zap},
   {href: "/whatsapp", label: "WhatsApp", icon: Send},
+  {href: "/instagram", label: "Instagram", icon: Instagram},
   {href: "/bots", label: "Meus bots", icon: Bot},
   {href: "/telegram", label: "Canais", icon: RadioTower},
   {href: "/logs", label: "Logs", icon: FileClock},

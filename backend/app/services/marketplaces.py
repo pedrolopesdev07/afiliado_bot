@@ -46,17 +46,20 @@ class MarketplaceProvider(ABC):
 
 
 class ShopeeProvider(MarketplaceProvider):
-    query = """
-    query ProductOffers($keyword: String, $shopId: Int64, $itemId: Int64, $productCatId: Int, $isKeySeller: Boolean, $listType: Int, $sortType: Int, $page: Int!, $limit: Int!) {
-      productOfferV2(keyword: $keyword, shopId: $shopId, itemId: $itemId, productCatId: $productCatId, isKeySeller: $isKeySeller, listType: $listType, sortType: $sortType, page: $page, limit: $limit) {
-        nodes {
-          itemId productName productLink offerLink imageUrl priceMin priceMax
-          priceDiscountRate sales ratingStar commissionRate commission shopId shopName productCatIds periodStartTime
-        }
-        pageInfo { page limit hasNextPage }
-      }
-    }
-    """
+    fields = """itemId productName productLink offerLink imageUrl priceMin priceMax
+        priceDiscountRate sales ratingStar commissionRate commission shopId shopName
+        productCatIds periodStartTime"""
+    variable_types = {"keyword": "String", "shopId": "Int64", "itemId": "Int64",
+                      "productCatId": "Int", "isKeySeller": "Boolean", "listType": "Int",
+                      "sortType": "Int", "page": "Int!", "limit": "Int!"}
+
+    @classmethod
+    def search_query(cls, variables):
+        # Shopee rejects null optional arguments and expects Int64 variables as strings.
+        declarations = ", ".join(f"${key}: {cls.variable_types[key]}" for key in variables)
+        arguments = ", ".join(f"{key}: ${key}" for key in variables)
+        return (f"query ProductOffers({declarations}) {{ productOfferV2({arguments}) {{ "
+                f"nodes {{ {cls.fields} }} pageInfo {{ page limit hasNextPage }} }} }}")
 
     @staticmethod
     def signed_request(app_id: str, secret: str, query: str, variables: dict) -> tuple[bytes, str]:
@@ -81,8 +84,8 @@ class ShopeeProvider(MarketplaceProvider):
         keywords = filters.get("required_keywords") or []
         variables = {
             "keyword": " ".join(str(value) for value in keywords) or None,
-            "shopId": int(filters["shop_id"]) if filters.get("shop_id") else None,
-            "itemId": int(filters["item_id"]) if filters.get("item_id") else None,
+            "shopId": str(int(filters["shop_id"])) if filters.get("shop_id") else None,
+            "itemId": str(int(filters["item_id"])) if filters.get("item_id") else None,
             "productCatId": (
                 int(filters["product_cat_id"]) if filters.get("product_cat_id") else None
             ),
@@ -94,8 +97,9 @@ class ShopeeProvider(MarketplaceProvider):
             "page": min(max(int(filters.get("page", 1)), 1), 100),
             "limit": min(max(int(filters.get("limit", 50)), 1), 50),
         }
+        variables = {key: value for key, value in variables.items() if value is not None}
         payload, authorization = self.signed_request(
-            settings.shopee_app_id, settings.shopee_secret, self.query, variables
+            settings.shopee_app_id, settings.shopee_secret, self.search_query(variables), variables
         )
         try:
             async with httpx.AsyncClient(timeout=30) as client:
@@ -117,6 +121,11 @@ class ShopeeProvider(MarketplaceProvider):
             raise MarketplaceError(f"Shopee recusou a consulta{suffix}: {message}")
 
         nodes = (((result.get("data") or {}).get("productOfferV2") or {}).get("nodes") or [])
+        return self.normalize(nodes, filters)
+
+    @staticmethod
+    def normalize(nodes, filters=None):
+        filters = filters or {}
         products = []
         for item in nodes:
             item_id, title = item.get("itemId"), item.get("productName")
@@ -149,6 +158,54 @@ class ShopeeProvider(MarketplaceProvider):
                 offer_start_at=_timestamp_or_none(item.get("periodStartTime")),
             ))
         return products
+
+    async def product_details(self, identities):
+        """Lookup exact (shop, item) pairs in batches, retaining partial successes."""
+        identities = list(dict.fromkeys((str(int(shop)), str(int(item))) for shop, item in identities))
+        found, failures = {}, {}
+        if not identities:
+            return found, failures
+        settings = get_settings()
+        if not settings.shopee_app_id or not settings.shopee_secret:
+            return found, dict.fromkeys(identities, "API Shopee não configurada.")
+        deadline = time.monotonic() + 60
+        async with httpx.AsyncClient(timeout=15) as client:
+            for offset in range(0, len(identities), 10):
+                batch = identities[offset:offset + 10]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    failures.update(dict.fromkeys(identities[offset:], "Tempo de consulta excedido. Tente completar os dados novamente."))
+                    break
+                # Numeric literals are validated above; no file text is interpolated.
+                query = "{ " + " ".join(
+                    f"p{i}: productOfferV2(shopId: {shop}, itemId: {item}, page: 1, limit: 1) "
+                    f"{{ nodes {{ {self.fields} }} }}" for i, (shop, item) in enumerate(batch)
+                ) + " }"
+                payload, authorization = self.signed_request(settings.shopee_app_id, settings.shopee_secret, query, {})
+                try:
+                    response = await client.post(settings.shopee_api_url, content=payload,
+                        headers={"Content-Type": "application/json", "Authorization": authorization},
+                        timeout=min(15, remaining))
+                    response.raise_for_status()
+                    result = response.json()
+                    if result.get("errors") and not result.get("data"):
+                        failures.update(dict.fromkeys(identities[offset:], "Shopee recusou a consulta. Tente novamente mais tarde."))
+                        break
+                except (httpx.HTTPError, ValueError):
+                    failures.update(dict.fromkeys(identities[offset:], "API Shopee indisponível. Tente novamente mais tarde."))
+                    break
+                for i, identity in enumerate(batch):
+                    nodes = ((result.get("data") or {}).get(f"p{i}") or {}).get("nodes") or []
+                    try:
+                        matches = [p for p in self.normalize(nodes)
+                                   if (p.shop_id, p.external_id) == identity]
+                    except (ValueError, ArithmeticError, TypeError):
+                        matches = []
+                    if matches:
+                        found[identity] = matches[0]
+                    else:
+                        failures[identity] = "Produto não retornado pela API Shopee. Dados do CSV preservados."
+        return found, failures
 
 
 def _decimal_or_none(value) -> Decimal | None:

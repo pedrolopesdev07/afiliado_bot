@@ -103,7 +103,7 @@ async def clear_pending_queue(data: ClearPendingQueue, user: User = Depends(curr
 
 class ReviewEdit(BaseModel):
     affiliate_generated_at: AffiliateGeneratedAt | None = None
-    image_url: HttpUrl | None = Field(default=None, max_length=2048)
+    image_url: HttpUrl | Literal[""] | None = Field(default=None, max_length=2048)
     title: str = Field(min_length=2, max_length=500)
     current_price: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
     affiliate_url: str | None = Field(default=None, max_length=2048)

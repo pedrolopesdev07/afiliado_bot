@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -37,6 +37,7 @@ from app.schemas import (
     OfferOut,
     ScheduledAutomationIn,
 )
+from app.services.affiliate_lifetime import AffiliateGeneratedAt
 from app.services.automation import (
     message_for,
     process_publication_queue,
@@ -49,6 +50,34 @@ from app.services.marketplaces import NormalizedProduct
 from app.services.publication_planning import plan_candidate_queue, resolve_plan
 
 router = APIRouter()
+
+
+@router.post("/marketplaces/shopee/complete-pending")
+async def complete_shopee_pending(user: User = Depends(current_user),
+                                  session: AsyncSession = Depends(get_session)):
+    from app.services.shopee_csv import complete_pending
+
+    return await complete_pending(session, user.id)
+
+
+@router.post("/marketplaces/shopee/import-csv")
+async def import_shopee_csv(
+    request: Request,
+    generated_at: AffiliateGeneratedAt,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    from app.services.shopee_csv import MAX_BYTES, import_csv
+
+    content = bytearray()
+    async for chunk in request.stream():
+        content.extend(chunk)
+        if len(content) > MAX_BYTES:
+            raise HTTPException(413, "O CSV deve ter até 5 MB.")
+    try:
+        return await import_csv(session, user.id, bytes(content), generated_at)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 async def set_rule_destinations(
