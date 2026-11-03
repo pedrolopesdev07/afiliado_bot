@@ -9,18 +9,14 @@ down_revision = "0009"
 
 
 def upgrade():
-    op.add_column(
-        "automation_settings",
-        sa.Column("repeat_block_days", sa.Integer(), server_default="30", nullable=False),
-    )
-    op.add_column(
-        "automation_settings",
-        sa.Column("last_worker_heartbeat_at", sa.DateTime(timezone=True), nullable=True),
-    )
-    op.add_column(
-        "automation_settings",
-        sa.Column("last_scheduler_heartbeat_at", sa.DateTime(timezone=True), nullable=True),
-    )
+    columns = {column["name"] for column in sa.inspect(op.get_bind()).get_columns("automation_settings")}
+    for name, column in (
+        ("repeat_block_days", sa.Column("repeat_block_days", sa.Integer(), server_default="30", nullable=False)),
+        ("last_worker_heartbeat_at", sa.Column("last_worker_heartbeat_at", sa.DateTime(timezone=True), nullable=True)),
+        ("last_scheduler_heartbeat_at", sa.Column("last_scheduler_heartbeat_at", sa.DateTime(timezone=True), nullable=True)),
+    ):
+        if name not in columns:
+            op.add_column("automation_settings", column)
 
 
 def downgrade():

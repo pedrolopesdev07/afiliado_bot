@@ -12,6 +12,7 @@ TABLES = [
     "product_candidates",
     "price_history",
     "stock_history",
+    "link_import_batches",
     "publication_queue",
     "system_events",
 ]

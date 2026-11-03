@@ -10,24 +10,27 @@ down_revision = "0008"
 
 
 def upgrade():
-    op.add_column(
-        "automation_settings",
-        sa.Column(
-            "scheduled_slots",
-            postgresql.JSONB(),
-            server_default=sa.text("'[]'::jsonb"),
-            nullable=False,
-        ),
-    )
-    op.add_column(
-        "mining_rules",
-        sa.Column(
-            "filters",
-            postgresql.JSONB(),
-            server_default=sa.text("'{}'::jsonb"),
-            nullable=False,
-        ),
-    )
+    inspector = sa.inspect(op.get_bind())
+    if "scheduled_slots" not in {column["name"] for column in inspector.get_columns("automation_settings")}:
+        op.add_column(
+            "automation_settings",
+            sa.Column(
+                "scheduled_slots",
+                postgresql.JSONB(),
+                server_default=sa.text("'[]'::jsonb"),
+                nullable=False,
+            ),
+        )
+    if "filters" not in {column["name"] for column in inspector.get_columns("mining_rules")}:
+        op.add_column(
+            "mining_rules",
+            sa.Column(
+                "filters",
+                postgresql.JSONB(),
+                server_default=sa.text("'{}'::jsonb"),
+                nullable=False,
+            ),
+        )
 
 
 def downgrade():

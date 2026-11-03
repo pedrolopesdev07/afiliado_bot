@@ -9,18 +9,40 @@ down_revision = "0005"
 
 
 def upgrade():
-    op.add_column("automation_settings", sa.Column("run_all_day", sa.Boolean(), server_default=sa.false(), nullable=False))
-    op.add_column("automation_settings", sa.Column("allowed_start_minute", sa.Integer(), server_default="480", nullable=False))
-    op.add_column("automation_settings", sa.Column("allowed_end_minute", sa.Integer(), server_default="1320", nullable=False))
-    op.execute("UPDATE automation_settings SET allowed_start_minute = allowed_start_hour * 60, allowed_end_minute = allowed_end_hour * 60")
+    inspector = sa.inspect(op.get_bind())
+    columns = {column["name"] for column in inspector.get_columns("automation_settings")}
+
+    for name, column in (
+        ("run_all_day", sa.Column("run_all_day", sa.Boolean(), server_default=sa.false(), nullable=False)),
+        ("allowed_start_minute", sa.Column("allowed_start_minute", sa.Integer(), server_default="480", nullable=False)),
+        ("allowed_end_minute", sa.Column("allowed_end_minute", sa.Integer(), server_default="1320", nullable=False)),
+    ):
+        if name not in columns:
+            op.add_column("automation_settings", column)
+
+    if "allowed_start_hour" in columns and "allowed_end_hour" in columns:
+        op.execute(
+            "UPDATE automation_settings SET allowed_start_minute = allowed_start_hour * 60, "
+            "allowed_end_minute = allowed_end_hour * 60"
+        )
     op.alter_column("automation_settings", "run_all_day", server_default=sa.true())
-    op.drop_column("automation_settings", "allowed_start_hour")
-    op.drop_column("automation_settings", "allowed_end_hour")
-    op.alter_column("automation_settings", "bulk_enabled", new_column_name="scheduled_send_enabled")
-    op.alter_column("automation_settings", "bulk_hour", new_column_name="scheduled_send_hour")
-    op.alter_column("automation_settings", "bulk_minute", new_column_name="scheduled_send_minute")
-    op.alter_column("automation_settings", "bulk_last_run_at", new_column_name="scheduled_send_last_run_at")
-    op.drop_column("automation_settings", "bulk_quantity")
+    for name in ("allowed_start_hour", "allowed_end_hour"):
+        if name in columns:
+            op.drop_column("automation_settings", name)
+
+    for old_name, new_name in (
+        ("bulk_enabled", "scheduled_send_enabled"),
+        ("bulk_hour", "scheduled_send_hour"),
+        ("bulk_minute", "scheduled_send_minute"),
+        ("bulk_last_run_at", "scheduled_send_last_run_at"),
+    ):
+        if old_name in columns and new_name not in columns:
+            op.alter_column("automation_settings", old_name, new_column_name=new_name)
+        elif old_name in columns:
+            op.drop_column("automation_settings", old_name)
+
+    if "bulk_quantity" in columns:
+        op.drop_column("automation_settings", "bulk_quantity")
 
 
 def downgrade():
