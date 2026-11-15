@@ -1,5 +1,6 @@
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
@@ -7,7 +8,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.base import CommissionRate
+from app.db.base import CommissionRate, Offer, Product
 
 CATEGORIES = [
     "Casa, Móveis e Decoração", "Acessórios para Veículos", "Informática",
@@ -80,19 +81,72 @@ def commission_values(
 async def estimate_commission(
     session: AsyncSession, price: Decimal, title: str, marketplace_category: str | None = None
 ) -> CommissionEstimate:
-    category = categorize(title, marketplace_category)
+    return (await estimate_commissions(
+        session, [(price, title, marketplace_category)]
+    ))[0]
+
+
+async def estimate_commissions(
+    session: AsyncSession,
+    offers: Sequence[tuple[Decimal, str, str | None]],
+) -> list[CommissionEstimate]:
+    if not offers:
+        return []
+
+    categories = [categorize(title, marketplace_category) for _, title, marketplace_category in offers]
     now = datetime.now(UTC)
-    rates = (await session.scalars(select(CommissionRate).where(
-        CommissionRate.marketplace == "mercado_livre",
-        CommissionRate.affiliate_profile == "generalist", CommissionRate.active.is_(True),
-        CommissionRate.category_name.in_([category, "Mais Categorias"]),
-        CommissionRate.effective_from <= now,
-        or_(CommissionRate.effective_until.is_(None), CommissionRate.effective_until > now),
-    ).order_by((CommissionRate.category_name == category).desc(), CommissionRate.effective_from.desc()))).first()
+    rates = (
+        await session.scalars(
+            select(CommissionRate)
+            .where(
+                CommissionRate.marketplace == "mercado_livre",
+                CommissionRate.affiliate_profile == "generalist",
+                CommissionRate.active.is_(True),
+                CommissionRate.category_name.in_({*categories, "Mais Categorias"}),
+                CommissionRate.effective_from <= now,
+                or_(CommissionRate.effective_until.is_(None), CommissionRate.effective_until > now),
+            )
+            .order_by(CommissionRate.effective_from.desc())
+        )
+    ).all()
     if not rates:
         raise RuntimeError("Tabela de comissões do Mercado Livre não configurada.")
-    direct, indirect, coupon = commission_values(
-        price, rates.direct_rate, rates.indirect_rate, rates.coupon_rate
+
+    estimates = []
+    for (price, _, _), category in zip(offers, categories, strict=True):
+        matching_rates = [rate for rate in rates if rate.category_name == category]
+        rate = matching_rates[0] if matching_rates else next(
+            (row for row in rates if row.category_name == "Mais Categorias"), None
+        )
+        if rate is None:
+            raise RuntimeError("Tabela de comissões do Mercado Livre não configurada.")
+        direct, indirect, coupon = commission_values(
+            price, rate.direct_rate, rate.indirect_rate, rate.coupon_rate
+        )
+        estimates.append(
+            CommissionEstimate(
+                category,
+                rate.direct_rate,
+                rate.indirect_rate,
+                rate.coupon_rate,
+                direct,
+                indirect,
+                coupon,
+            )
+        )
+    return estimates
+
+
+async def apply_offer_commission(
+    session: AsyncSession, offer: Offer, product: Product
+) -> None:
+    if product.marketplace != "mercado_livre":
+        return
+
+    estimate = await estimate_commission(
+        session, offer.price_snapshot, product.title, product.category
     )
-    return CommissionEstimate(category, rates.direct_rate, rates.indirect_rate, rates.coupon_rate,
-        direct, indirect, coupon)
+    offer.commission_category = estimate.category
+    offer.estimated_direct_commission = estimate.direct_value
+    offer.estimated_indirect_commission = estimate.indirect_value
+    offer.estimated_coupon_commission = estimate.coupon_value

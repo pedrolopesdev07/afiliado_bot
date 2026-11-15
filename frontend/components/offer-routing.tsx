@@ -2,21 +2,25 @@
 import Link from "next/link";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 import { DestinationPicker } from "@/components/destination-picker";
 
 export function OfferRouting({
   offerIds,
+  offerNames = {},
   disabled = false,
   publicationOnly = false,
 }: {
   offerIds: string[];
+  offerNames?: Record<string, string>;
   disabled?: boolean;
   publicationOnly?: boolean;
 }) {
   const [mode, setMode] = useState(publicationOnly ? "queue" : "review");
   const [destinations, setDestinations] = useState<string[]>([]);
   const [completed, setCompleted] = useState<string[]>([]);
+  const [approved, setApproved] = useState<string[]>([]);
+  const [failures, setFailures] = useState<{ id: string; message: string }[]>([]);
   const qc = useQueryClient();
   const groups = useQuery({
     queryKey: ["destinations"],
@@ -25,24 +29,56 @@ export function OfferRouting({
         "/telegram-destinations",
       ),
   });
-  const pending = offerIds.filter((id) => !completed.includes(id));
+  const pending = offerIds.filter(
+    (id) => !completed.includes(id) && !approved.includes(id),
+  );
+  const completedForSelection = completed.filter((id) => offerIds.includes(id));
+  const approvedForSelection = approved.filter((id) => offerIds.includes(id));
+  const failuresForSelection = failures.filter(({ id }) => offerIds.includes(id));
   const route = useMutation({
     mutationFn: async () => {
+      const completedIds: string[] = [];
+      const approvedIds: string[] = [];
+      const failedOffers: { id: string; message: string }[] = [];
       for (const id of pending) {
-        const candidate = await api<{ id: string }>(
-          `/automation/offers/${id}/review`,
-          { method: "POST" },
-        );
-        if (mode === "direct" || mode === "queue")
-          await api(`/candidates/${candidate.id}/approve`, {
-            method: "POST",
-            body: JSON.stringify({
-              destination_ids: destinations,
-              send_now: mode === "direct",
-            }),
-          });
-        setCompleted((ids) => [...ids, id]);
+        try {
+          const candidate = await api<{ id: string }>(
+            `/automation/offers/${id}/review`,
+            { method: "POST" },
+          );
+          if (mode === "direct" || mode === "queue")
+            await api(`/candidates/${candidate.id}/approve`, {
+              method: "POST",
+              body: JSON.stringify({
+                destination_ids: destinations,
+                send_now: mode === "direct",
+              }),
+            });
+          completedIds.push(id);
+        } catch (error) {
+          if (
+            error instanceof ApiError &&
+            error.status === 409 &&
+            error.message === "Este produto já foi aprovado para publicação."
+          ) {
+            approvedIds.push(id);
+          } else {
+            failedOffers.push({
+              id,
+              message:
+                error instanceof Error
+                  ? error.message
+                  : "Não foi possível encaminhar esta oferta.",
+            });
+          }
+        }
       }
+      return { completedIds, approvedIds, failedOffers };
+    },
+    onSuccess: ({ completedIds, approvedIds, failedOffers }) => {
+      setCompleted((ids) => [...new Set([...ids, ...completedIds])]);
+      setApproved((ids) => [...new Set([...ids, ...approvedIds])]);
+      setFailures(failedOffers);
     },
     onSettled: () => {
       qc.invalidateQueries({ queryKey: ["candidates"] });
@@ -109,9 +145,28 @@ export function OfferRouting({
           {route.error?.message || groups.error?.message}
         </p>
       )}
-      {!!completed.length && (
+      {!!approvedForSelection.length && (
+        <p className="status-warn text-sm" role="status">
+          Já aprovada(s) para publicação:{" "}
+          {approvedForSelection.map((id) => offerNames[id] || id).join(", ")}. Não foram
+          reenviadas para revisão.
+        </p>
+      )}
+      {!!failuresForSelection.length && (
+        <div className="status-warn text-sm" role="alert">
+          <p>Não foi possível encaminhar estas ofertas:</p>
+          <ul className="list-disc pl-5">
+            {failuresForSelection.map(({ id, message }) => (
+              <li key={id}>
+                {offerNames[id] || id}: {message}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {!!completedForSelection.length && (
         <p className="status-ok text-sm" role="status">
-          {completed.length} oferta(s) encaminhada(s). Confira o resultado e
+          {completedForSelection.length} oferta(s) encaminhada(s). Confira o resultado e
           possíveis falhas na Automação.
         </p>
       )}

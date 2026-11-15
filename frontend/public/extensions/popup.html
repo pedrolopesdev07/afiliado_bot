@@ -1,0 +1,23 @@
+﻿<!doctype html>
+<html lang="pt-BR">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OfertaBot — Capturar ofertas</title><link rel="stylesheet" href="popup.css"></head>
+<body data-market="mercado-livre">
+  <header><span>OFERTABOT · CAPTURADOR 1.4.1</span>
+    <nav class="stores" aria-label="Loja da captura">
+      <button type="button" data-store="mercado-livre" aria-pressed="true">Mercado Livre</button>
+      <button type="button" data-store="shopee" aria-pressed="false">Shopee</button>
+      <button type="button" data-store="aliexpress" aria-pressed="false">AliExpress</button>
+    </nav>
+    <h1 id="heading">Achados do Mercado Livre</h1><p id="intro">Capture os produtos da página e copie os links selecionados.</p>
+  </header>
+  <label>Nome da captura<input id="name" maxlength="150" placeholder="Achados do dia"></label>
+  <label class="copy-filter"><input id="ignore-copied" type="checkbox" checked> Ignorar produtos já copiados nesta página</label>
+  <p class="hint">Nos lotes de 5 da Shopee, o histórico só é atualizado ao confirmar a colagem.</p>
+  <button id="capture" class="primary">Capturar página atual</button>
+  <p id="message" role="status" aria-live="polite"></p>
+  <div class="toolbar"><strong id="count">0 selecionados</strong><div><button id="select" type="button">Selecionar primeiros 30</button><button id="next" type="button" hidden>Próximos 150</button><button id="clear" type="button">Limpar</button></div></div>
+  <div id="products"></div>
+  <footer><button id="csv" class="primary" hidden disabled>Baixar CSV de produtos</button><button id="copy" disabled>Copiar links</button><button id="copy-five" class="primary" hidden disabled>Copiar 5 links</button><button id="cancel-copy" hidden>Cancelar cópia</button></footer>
+  <p class="hint">A seleção fica salva por loja neste navegador. Role a página e capture novamente para incluir produtos carregados.</p>
+  <script type="module" src="popup.js"></script>
+</body></html>

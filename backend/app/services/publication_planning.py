@@ -1,5 +1,8 @@
 """Publication preferences and one-time scheduling in Brasilia time."""
+import re
+import unicodedata
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from random import Random
 from typing import Literal
 from uuid import UUID
@@ -9,6 +12,33 @@ from pydantic import AwareDatetime, BaseModel, Field, model_validator
 from sqlalchemy import select
 
 from app.db.base import PublicationQueue, QueueStatus, WhatsAppPublication
+
+QueueOrder = Literal["fifo", "random", "price_asc", "price_desc", "masculine", "feminine"]
+_GENDER_TERMS = {
+    "masculine": re.compile(r"\b(?:masculin[oa]s?|homens?|men|man)\b"),
+    "feminine": re.compile(r"\b(?:feminin[oa]s?|mulheres?|women|woman|ladies)\b"),
+}
+
+
+def _normalized_product_text(title: str, category: str = "") -> str:
+    value = unicodedata.normalize("NFKD", f"{title} {category}".casefold())
+    return "".join(char for char in value if not unicodedata.combining(char))
+
+
+def queue_order_key(order: QueueOrder, price: Decimal | None, title: str, identity, category: str = "", seed: str = ""):
+    if order == "price_asc":
+        return price if price is not None else Decimal("Infinity")
+    if order == "price_desc":
+        return -price if price is not None else Decimal("Infinity")
+    if order in ("masculine", "feminine"):
+        text = _normalized_product_text(title, category)
+        return 0 if _GENDER_TERMS[order].search(text) else 1
+    if order == "random":
+        value = 2166136261
+        for char in (f"{seed}:{identity}" if seed else str(identity)):
+            value = ((value ^ ord(char)) * 16777619) & 0xFFFFFFFF
+        return value
+    return 0
 
 
 class RhythmProfile(BaseModel):
@@ -62,6 +92,8 @@ def validate_rhythm_profiles(profiles: list[RhythmProfile]):
 
 
 class PublicationPolicy(BaseModel):
+    queue_order: QueueOrder = "fifo"
+    queue_random_seed: str = Field(default="", max_length=64)
     random_mode: Literal["interval", "hour", "day"] = "interval"
     random_posts: int = Field(default=1, ge=1, le=60)
     typing_enabled: bool = False

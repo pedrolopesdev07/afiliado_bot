@@ -98,6 +98,22 @@ def social_card(title, price, image):
             f'<span aria-label="Agora: {price} reais"></span></div>')
 
 
+@pytest.mark.parametrize("current,previous,expected", [
+    ("Agora: 272 reais com 65 centavos", "Antes: 599 reais", "272.65"),
+    ("Ahora: 272 reales con 65 centavos", "Antes: 599 reales", "272.65"),
+    ("Ahora: 1.272 reales", "Antes: 1.599 reales con 90 centavos", "1272"),
+])
+def test_social_import_accepts_portuguese_and_spanish_price_labels(current, previous, expected):
+    html = social_card("Relógio", "100", "https://example.test/watch.jpg")
+    html = html.replace('aria-label="Agora: 100 reais"', f'aria-label="{current}"')
+    html = html.replace('</div>', f'<s aria-label="{previous}"></s></div>', 1)
+    result = ProductImporter()._import_mercado_livre_social(html)
+    assert result.price == Decimal(expected)
+    assert result.original_price == Decimal("1599.90" if "1.599" in previous else "599")
+    assert result.title == "Relógio"
+    assert result.image_url == "https://example.test/watch.jpg"
+
+
 def test_social_import_never_uses_neighbor_image_or_price():
     html = social_card("Primeiro", "100", "https://example.test/first.jpg")
     html += social_card("Segundo", "900", "https://example.test/second.jpg")

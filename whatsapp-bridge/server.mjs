@@ -1,12 +1,15 @@
 import http from "node:http";
-import {timingSafeEqual} from "node:crypto";
+import {timingSafeEqual, randomUUID} from "node:crypto";
 import {readdir} from "node:fs/promises";
 import {resolve} from "node:path";
-import baileys, {BufferJSON, DisconnectReason, fetchLatestBaileysVersion, initAuthCreds, proto} from "@whiskeysockets/baileys";
+import baileys, {BufferJSON, DisconnectReason, fetchLatestBaileysVersion, initAuthCreds, proto, WAMessageStubType} from "@whiskeysockets/baileys";
 import pino from "pino";
 import QRCode from "qrcode";
 import {encryptedStore} from "./storage.mjs";
 import {offerMessage} from "./offer-message.mjs";
+import {deliveryGroup} from "./delivery-group.mjs";
+import {groupWelcome} from "./group-welcome.mjs";
+import {futureEntries} from "./future-entries.mjs";
 
 const makeWASocket = typeof baileys === "function" ? baileys : baileys.default;
 const token = process.env.WHATSAPP_BRIDGE_TOKEN;
@@ -52,6 +55,95 @@ async function create(id, explicit) {
   const socket = makeWASocket({auth, logger, ...(version ? {version} : {}), printQRInTerminal: false, markOnlineOnConnect: false,
     syncFullHistory: false, shouldSyncHistoryMessage: () => false});
   state.socket = socket;
+  const knownGroups = new Set(data.welcomeGroupIds || []);
+  const rememberGroup = groupId => {
+    if (!/^[0-9-]+@g\.us$/.test(groupId || "") || knownGroups.has(groupId)) return;
+    knownGroups.add(groupId);
+    data.welcomeGroupIds = [...knownGroups];
+    void persist().catch(() => console.error("WhatsApp welcome: group discovery persistence failed"));
+  };
+  state.rememberGroup = rememberGroup;
+  const isActive = () => sessions.get(id) === state && !state.stopped && state.status === "connected";
+  const entries = futureEntries(socket);
+  let entriesReady = false;
+  let selectedGroups = new Set();
+  async function loadSelectedGroups() {
+    const response = await fetch(`http://backend:8000/api/v1/whatsapp/internal/welcome-groups/${id}`, {
+      headers: {Authorization: `Bearer ${token}`},
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) throw new Error(`Welcome selection unavailable (${response.status})`);
+    const result = await response.json();
+    if (!Array.isArray(result.group_ids)) throw new Error("Invalid welcome selection");
+    selectedGroups = new Set(result.group_ids);
+    return selectedGroups;
+  }
+  const welcome = groupWelcome(socket, {
+    isActive,
+    isSelected: async groupId => (await loadSelectedGroups()).has(groupId),
+    onJoin: async groupId => {
+      const response = await fetch("http://backend:8000/api/v1/whatsapp/internal/member-joined", {
+        method: "POST",
+        headers: {"Content-Type": "application/json", Authorization: `Bearer ${token}`},
+        body: JSON.stringify({account_id: id, group_id: groupId, event_id: randomUUID()}),
+        signal: AbortSignal.timeout(45000),
+      });
+      if (!response.ok) throw new Error(`Join offer callback failed (${response.status})`);
+    },
+    onResult: result => console.info(`WhatsApp welcome: ${result}`),
+    onError: error => console.error("WhatsApp welcome: failed", Number(error?.output?.statusCode) || "unknown"),
+  });
+  socket.ev.on("group-participants.update", update => {
+    rememberGroup(update.id);
+    void handleFutureEntry(update);
+  });
+  async function handleFutureEntry(update) {
+    if (!isActive() || !entriesReady) return;
+    try {
+      if (!selectedGroups.has(update.id)) return;
+      const accepted = await entries.accept(update);
+      if (accepted && isActive()) await welcome(accepted);
+    } catch { console.error("WhatsApp welcome: entry verification unavailable"); }
+  }
+  const joinStubs = new Set(["GROUP_PARTICIPANT_ADD", "GROUP_PARTICIPANT_INVITE",
+    "GROUP_PARTICIPANT_ADD_REQUEST_JOIN", "GROUP_PARTICIPANT_ACCEPT",
+    "GROUP_PARTICIPANT_LINKED_GROUP_JOIN", "GROUP_PARTICIPANT_JOINED_GROUP_AND_PARENT_GROUP"]
+    .map(name => WAMessageStubType[name]).filter(value => value !== undefined));
+  socket.ev.on("messages.upsert", ({messages, type}) => {
+    for (const message of messages) {
+      rememberGroup(message.key?.remoteJid);
+      if (type === "notify" && joinStubs.has(message.messageStubType)) {
+        if (message.messageTimestamp == null) continue;
+        void handleFutureEntry({id: message.key?.remoteJid, action: "add",
+          timestamp: Number(message.messageTimestamp), participants: message.messageStubParameters || []});
+      }
+    }
+  });
+  socket.ev.on("groups.update", groups => {
+    for (const group of groups) rememberGroup(group.id);
+  });
+  // Only selected offer destinations seed baselines; existing members are never greeted.
+  let membershipCheck;
+  const checkMembership = () => {
+    if (!isActive()) return Promise.resolve();
+    if (membershipCheck) return membershipCheck;
+    membershipCheck = loadSelectedGroups().then(async groups => {
+      await entries.prime(groups);
+      entriesReady = true;
+      console.info(`WhatsApp welcome: baselines-ready selected-groups=${groups.size}`);
+      return {checked: groups.size};
+    }).catch(() => {
+      selectedGroups = new Set();
+      console.error("WhatsApp welcome: selected groups unavailable");
+    }).finally(() => { membershipCheck = null; });
+    return membershipCheck;
+  };
+  state.checkMembership = checkMembership;
+  const membershipTimer = setInterval(() => {
+    if (sessions.get(id) !== state || state.stopped) clearInterval(membershipTimer);
+    else void checkMembership();
+  }, 30_000);
+  membershipTimer.unref();
   socket.ev.on("creds.update", () => { persist().catch(() => { state.status = "disconnected"; socket.end(undefined); }); });
   socket.ev.on("connection.update", update => {
     void (async () => {
@@ -60,8 +152,10 @@ async function create(id, explicit) {
       if (update.connection === "open") {
         state.status = "connected"; state.qr = null;
         state.phone = socket.user?.id?.split(":")[0]?.split("@")[0] || null;
+        void checkMembership();
       }
       if (update.connection === "close") {
+        clearInterval(membershipTimer);
         state.qr = null;
         const loggedOut = update.lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut;
         state.errorCode = update.lastDisconnect?.error?.output?.statusCode || null;
@@ -89,12 +183,23 @@ function reply(res, code, data) {
 
 const server = http.createServer(async (req, res) => {
   if (!authorized(req)) return reply(res, 401, {error: "Unauthorized"});
-  const match = /^\/accounts\/([a-f0-9-]+)(?:\/(connect|disconnect|groups|send))?$/.exec(req.url || "");
+  const match = /^\/accounts\/([a-f0-9-]+)(?:\/(connect|disconnect|groups|send|watch-groups))?$/.exec(req.url || "");
   if (!match || !UUID.test(match[1])) return reply(res, 404, {error: "Not found"});
   const [, id, action] = match;
   try {
     let state = sessions.get(id);
     if (!action && req.method === "GET") return reply(res, 200, view(state));
+    if (action === "watch-groups" && req.method === "POST") {
+      if (state?.status !== "connected") return reply(res, 409, {error: "Not connected"});
+      const input = await body(req);
+      if (!Array.isArray(input.group_ids) || input.group_ids.length > 100 ||
+          input.group_ids.some(groupId => typeof groupId !== "string" || !/^[0-9-]+@g\.us$/.test(groupId))) {
+        return reply(res, 400, {error: "Invalid groups"});
+      }
+      for (const groupId of input.group_ids) state.rememberGroup(groupId);
+      const result = await state.checkMembership();
+      return reply(res, 200, {registered: input.group_ids.length, checked: result?.checked || 0});
+    }
     if (action === "connect" && req.method === "POST") return reply(res, 200, view(await open(id, true)));
     if (action === "disconnect" && req.method === "POST") {
       if (state) { state.stopped = true; state.status = "disconnected"; state.qr = null; state.socket.end(undefined); }
@@ -118,8 +223,13 @@ const server = http.createServer(async (req, res) => {
       if (state?.status !== "connected" || state.busy) return reply(res, 200, {status: "rejected"});
       state.busy = true;
       try {
-        const groups = await state.socket.groupFetchAllParticipating();
-        if (!groups[input.group_id]) return reply(res, 200, {status: "rejected"});
+        try {
+          if (!await deliveryGroup(state.socket, input.group_id)) return reply(res, 200, {status: "rejected"});
+        } catch {
+          // No reservation or send has occurred: safe to retry after a delay.
+          return reply(res, 200, {status: "deferred"});
+        }
+        state.rememberGroup(input.group_id);
         // Durable reservation before crossing the delivery boundary.
         state.attempts[input.id] = {status: "unknown"};
         await store.write(`${id}-attempts`, state.attempts);
@@ -143,7 +253,11 @@ const server = http.createServer(async (req, res) => {
       } finally { state.busy = false; }
     }
     return reply(res, 404, {error: "Not found"});
-  } catch { return reply(res, 503, {error: "WhatsApp operation unavailable"}); }
+  } catch (error) {
+    console.error("WhatsApp operation failed", action, error?.name,
+      Number(error?.output?.statusCode) || "unknown", error?.stack?.split("\n").slice(1, 3).join("\n"));
+    return reply(res, 503, {error: "WhatsApp operation unavailable"});
+  }
 });
 server.listen(3100, "0.0.0.0");
 for (const filename of await readdir(root).catch(() => [])) {

@@ -374,7 +374,7 @@ export default function AliExpressPage() {
           </p>
         </div>
         <a
-          href="/extensions/ofertabot-mercado-livre.zip"
+          href="/extensions/ofertabot-mercado-livre.zip?v=1.4.1"
           download
           className="btn-secondary"
         >
@@ -836,6 +836,12 @@ export default function AliExpressPage() {
                     <OfferRouting
                       key={selection.data.id}
                       offerIds={offers.map((item) => item.offer_id!)}
+                      offerNames={Object.fromEntries(
+                        offers.map((item) => [
+                          item.offer_id!,
+                          item.snapshot.title,
+                        ]),
+                      )}
                       publicationOnly
                     />
                   )}

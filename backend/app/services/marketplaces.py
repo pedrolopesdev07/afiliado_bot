@@ -1,6 +1,7 @@
 import hashlib
 import json
 import time
+import unicodedata
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -46,6 +47,11 @@ class MarketplaceProvider(ABC):
 
 
 class ShopeeProvider(MarketplaceProvider):
+    def __init__(self):
+        self.warnings = []
+        self._keyword_unavailable = False
+        self._catalog_pages = {}
+
     fields = """itemId productName productLink offerLink imageUrl priceMin priceMax
         priceDiscountRate sales ratingStar commissionRate commission shopId shopName
         productCatIds periodStartTime"""
@@ -98,6 +104,90 @@ class ShopeeProvider(MarketplaceProvider):
             "limit": min(max(int(filters.get("limit", 50)), 1), 50),
         }
         variables = {key: value for key, value in variables.items() if value is not None}
+        keyword = variables.get("keyword")
+        if keyword and self._keyword_unavailable:
+            variables.pop("keyword")
+        result = await self._search_result(settings, variables)
+        errors = result.get("errors") or []
+        if keyword and "keyword" in variables and errors and all(
+            str((error.get("extensions") or {}).get("code")) == "10000" for error in errors
+        ):
+            # The keyword resolver can fail while the general catalog still works.
+            # Keep every other remote constraint and enforce the terms locally.
+            variables.pop("keyword")
+            result = await self._search_result(settings, variables)
+            if not result.get("errors"):
+                self._keyword_unavailable = True
+                self.warnings.append(
+                    "A busca por palavras-chave da Shopee retornou erro 10000. "
+                    "Os termos foram aplicados localmente ao catálogo consultado; "
+                    "a busca pode retornar menos produtos."
+                )
+        local_category = None
+        if variables.get("productCatId") and result.get("errors") and all(
+            str((error.get("extensions") or {}).get("code")) == "10000"
+            for error in result["errors"]
+        ):
+            # Some category resolvers reject listType=0. Try the same category
+            # without that optional argument before consulting the broad catalog.
+            variables.pop("listType", None)
+            result = await self._search_result(settings, variables)
+            if result.get("errors") and all(
+                str((error.get("extensions") or {}).get("code")) == "10000"
+                for error in result["errors"]
+            ):
+                local_category = str(variables.pop("productCatId"))
+                variables["listType"] = int(filters.get("list_type", 0))
+                result = await self._search_result(settings, variables)
+                self.warnings.append(
+                    "A consulta por categoria da Shopee está instável. "
+                    "A categoria foi conferida pelos IDs dos produtos no catálogo; "
+                    "a busca pode retornar menos produtos."
+                )
+        if result.get("errors"):
+            error = result["errors"][0]
+            extension = error.get("extensions") or {}
+            code = extension.get("code")
+            message = extension.get("message") or error.get("message") or "Erro desconhecido"
+            suffix = f" ({code})" if code else ""
+            raise MarketplaceError(f"Shopee recusou a consulta{suffix}: {message}")
+
+        nodes = (((result.get("data") or {}).get("productOfferV2") or {}).get("nodes") or [])
+        products = self.normalize(nodes, filters)
+        local_keyword = keyword if keyword and "keyword" not in variables and not filters.get("catalog_fallback_unfiltered") else None
+        if local_category or local_keyword:
+            def searchable(value):
+                return "".join(char for char in unicodedata.normalize("NFKD", value.casefold())
+                               if not unicodedata.combining(char))
+            terms = searchable(local_keyword or "").split()
+            products = []
+            seen = set()
+            # A short *filtered* page does not mean the catalog is exhausted.
+            # Inspect a bounded 250-item window instead of stopping on zero matches.
+            for offset in range(5):
+                catalog_variables = {**variables, "limit": 50, "page": variables["page"] + offset}
+                if catalog_variables["page"] > 100:
+                    break
+                catalog = await self._search_result(settings, catalog_variables)
+                if catalog.get("errors"):
+                    raise MarketplaceError("A Shopee interrompeu a consulta alternativa do catálogo. Tente novamente mais tarde.")
+                page = (catalog.get("data") or {}).get("productOfferV2") or {}
+                page_nodes = page.get("nodes") or []
+                for product in self.normalize(page_nodes, filters):
+                    if (product.external_id not in seen
+                            and (not local_category or local_category in product.category_ids)
+                            and all(term in searchable(product.title) for term in terms)):
+                        products.append(product)
+                        seen.add(product.external_id)
+                if len(products) >= variables["limit"] or not page_nodes or (page.get("pageInfo") or {}).get("hasNextPage") is False:
+                    break
+            products = products[:variables["limit"]]
+        return products
+
+    async def _search_result(self, settings, variables):
+        cache_key = json.dumps(variables, sort_keys=True)
+        if "keyword" not in variables and cache_key in self._catalog_pages:
+            return self._catalog_pages[cache_key]
         payload, authorization = self.signed_request(
             settings.shopee_app_id, settings.shopee_secret, self.search_query(variables), variables
         )
@@ -112,16 +202,9 @@ class ShopeeProvider(MarketplaceProvider):
                 result = response.json()
         except (httpx.HTTPError, ValueError) as exc:
             raise MarketplaceError("Falha ao consultar a API oficial da Shopee.") from exc
-        if result.get("errors"):
-            error = result["errors"][0]
-            extension = error.get("extensions") or {}
-            code = extension.get("code")
-            message = extension.get("message") or error.get("message") or "Erro desconhecido"
-            suffix = f" ({code})" if code else ""
-            raise MarketplaceError(f"Shopee recusou a consulta{suffix}: {message}")
-
-        nodes = (((result.get("data") or {}).get("productOfferV2") or {}).get("nodes") or [])
-        return self.normalize(nodes, filters)
+        if "keyword" not in variables and not result.get("errors"):
+            self._catalog_pages[cache_key] = result
+        return result
 
     @staticmethod
     def normalize(nodes, filters=None):

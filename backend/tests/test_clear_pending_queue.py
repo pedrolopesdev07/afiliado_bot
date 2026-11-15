@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 import test_whatsapp as fixtures
 
-from app.api.v1.offer_workflow import ClearPendingQueue, clear_pending_queue
+from app.api.v1.offer_workflow import ClearPendingQueue, clear_failed_queue, clear_pending_queue, clear_uncertain_queue
 from app.db.base import PublicationQueue, TelegramBot, TelegramDestination, WhatsAppPublication
 
 
@@ -50,3 +50,29 @@ class ClearPendingTests(unittest.IsolatedAsyncioTestCase):
                 await session.refresh(row)
                 assert row.status == ('cancelled' if original == 'pending' else original)
             assert await clear_pending_queue(ClearPendingQueue(all_pending=True), self.user, session) == {'cleared': 0}
+            assert await clear_failed_queue(self.other, session) == {'cleared': 0}
+            assert await clear_failed_queue(self.user, session) == {'cleared': 2}
+            for _, row, original in rows:
+                await session.refresh(row)
+                assert row.status == ('cancelled' if original in ('pending', 'failed') else original)
+            assert await clear_failed_queue(self.user, session) == {'cleared': 0}
+
+    async def test_clear_uncertain_preserves_recent_attempts_and_owner(self):
+        async with self.sessions() as session:
+            rows = []
+            for age in (1, 6):
+                row = WhatsAppPublication(user_id=self.user.id, offer_id=self.offer.id,
+                    account_id=self.account.id, destination_id=self.dest.id,
+                    text="Test", group_id=self.dest.group_id, request_key=str(uuid4()),
+                    status="processing", started_at=datetime.now(UTC) - timedelta(minutes=age),
+                    scheduled_for=datetime.now(UTC))
+                session.add(row)
+                rows.append(row)
+            await session.commit()
+            assert await clear_uncertain_queue(self.other, session) == {"cleared": 0}
+            assert await clear_uncertain_queue(self.user, session) == {"cleared": 1}
+            for row, expected in zip(rows, ("processing", "cancelled")):
+                await session.refresh(row)
+                assert row.status == expected
+            assert "incerto" in rows[1].error
+            assert await clear_uncertain_queue(self.user, session) == {"cleared": 0}

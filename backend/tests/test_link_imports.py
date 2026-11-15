@@ -31,11 +31,13 @@ from app.api.v1.offer_workflow import (
     PublicationSettingsIn,
     QueueAction,
     QueueEdit,
+    QueueOrderIn,
     ReviewEdit,
     edit_queue,
     edit_review,
     offer_to_review,
     publication_queue,
+    publication_queue_order,
     publication_settings,
     queue_action,
 )
@@ -43,6 +45,7 @@ from app.db.base import (
     AutomationSettings,
     Base,
     CandidateStatus,
+    CommissionRate,
     DestinationType,
     LinkImportItem,
     MiningRule,
@@ -53,13 +56,14 @@ from app.db.base import (
     PublicationQueue,
     PublicationStatus,
     QueueStatus,
+    ScanRun,
     TelegramBot,
     TelegramDestination,
     User,
 )
 from app.schemas import CandidateApprove, CandidateBulkApprove, MiningRunIn
 from app.services.automation import process_publication_queue, scan_due_rules, scan_rule
-from app.services.marketplaces import NormalizedProduct
+from app.services.marketplaces import MarketplaceError, NormalizedProduct
 from app.services.product_import import ImportedProduct, ProductImportError
 from app.services.publication_planning import PublicationPlan, PublicationPolicy
 from app.services.telegram import TelegramDeliveryUnknown, TelegramError
@@ -104,7 +108,29 @@ class LinkImportsTests(unittest.IsolatedAsyncioTestCase):
                 destination_type=DestinationType.channel,
                 bot_can_post=True,
             )
-            session.add(self.dest)
+            session.add_all(
+                [
+                    self.dest,
+                    CommissionRate(
+                        marketplace="mercado_livre",
+                        affiliate_profile="generalist",
+                        category_name="Eletrônicos, Áudio e Vídeo",
+                        direct_rate=Decimal("5"),
+                        indirect_rate=Decimal("2.5"),
+                        coupon_rate=Decimal("3"),
+                        effective_from=datetime.now(UTC) - timedelta(days=1),
+                    ),
+                    CommissionRate(
+                        marketplace="mercado_livre",
+                        affiliate_profile="generalist",
+                        category_name="Mais Categorias",
+                        direct_rate=Decimal("12"),
+                        indirect_rate=Decimal("6"),
+                        coupon_rate=Decimal("3"),
+                        effective_from=datetime.now(UTC) - timedelta(days=1),
+                    ),
+                ]
+            )
             await session.commit()
 
     async def asyncTearDown(self):
@@ -190,6 +216,25 @@ class LinkImportsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ml.status, QueueStatus.completed)
                 self.assertEqual(shopee.status, QueueStatus.pending)
 
+    async def test_selected_queue_order_determines_next_actual_send(self):
+        async with self.sessions() as session:
+            await publication_settings(PublicationSettingsIn(
+                enabled=True, policy=PublicationPolicy(queue_order="price_asc")
+            ), self.user, session)
+            expensive = await self.planned_queue(session, identity="expensive")
+            cheap = await self.planned_queue(session, identity="cheap")
+            (await session.get(Offer, expensive.offer_id)).price_snapshot = Decimal("100")
+            (await session.get(Offer, cheap.offer_id)).price_snapshot = Decimal("10")
+            await session.commit()
+            with patch("app.services.automation.telegram.send", new_callable=AsyncMock, return_value="42"), patch(
+                "app.services.automation.decrypt_token", return_value="test"
+            ):
+                self.assertEqual(await process_publication_queue(
+                    session, user_id=self.user.id, force=True, limit=1
+                ), 1)
+            self.assertEqual(cheap.status, QueueStatus.completed)
+            self.assertEqual(expensive.status, QueueStatus.pending)
+
     async def test_weekdays_daily_limit_and_expiry_are_enforced(self):
         from zoneinfo import ZoneInfo
         today = datetime.now(ZoneInfo("America/Sao_Paulo")).weekday()
@@ -266,6 +311,31 @@ class LinkImportsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(send.call_args.kwargs["queue_ids"], [identity])
                 self.assertEqual(send.call_args.kwargs["user_id"], self.user.id)
 
+    async def test_changing_one_queue_destination_preserves_other_queues_and_defaults(self):
+        async with self.sessions() as session:
+            batch = await self.imported(session)
+            other = TelegramDestination(user_id=self.user.id, bot_id=self.dest.bot_id,
+                name="Outro grupo", chat_id="987654", destination_type=DestinationType.group,
+                bot_can_post=True)
+            settings = AutomationSettings(user_id=self.user.id,
+                publication_policy={"destination_ids": [str(self.dest.id)]})
+            session.add_all([other, settings])
+            await session.flush()
+            offer_id = batch["items"][0]["offer_id"]
+            rows = [PublicationQueue(user_id=self.user.id, offer_id=offer_id,
+                bot_id=self.dest.bot_id, destination_id=self.dest.id,
+                available_at=datetime.now(UTC), status=QueueStatus.pending) for _ in range(2)]
+            session.add_all(rows)
+            await session.commit()
+            await edit_queue(rows[0].id, QueueEdit(message_text="Texto da fila",
+                destination_id=other.id), self.user, session)
+            await session.refresh(rows[0])
+            await session.refresh(rows[1])
+            await session.refresh(settings)
+            self.assertEqual(rows[0].destination_id, other.id)
+            self.assertEqual(rows[1].destination_id, self.dest.id)
+            self.assertEqual(settings.publication_policy["destination_ids"], [str(self.dest.id)])
+
     async def test_bulk_queue_does_not_send_and_settings_apply_to_legacy_batches(self):
         async with self.sessions() as session:
             batch = await self.imported(session)
@@ -282,6 +352,34 @@ class LinkImportsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(updated["settings"]["minimum_interval_minutes"], 20)
             await publication_settings(SettingsIn(enabled=False), self.user, session)
             self.assertFalse((await get_batch(batch["id"], self.user, session))["settings"]["enabled"])
+
+    async def test_queue_order_saves_in_existing_policy_without_resetting_schedule(self):
+        async with self.sessions() as session:
+            settings = AutomationSettings(
+                user_id=self.user.id,
+                scheduled_send_enabled=True,
+                publication_policy={"typing_enabled": True},
+            )
+            session.add(settings)
+            await session.commit()
+            result = await publication_queue_order(
+                QueueOrderIn(queue_order="price_desc"), self.user, session
+            )
+            self.assertEqual(result["policy"]["queue_order"], "price_desc")
+            self.assertTrue(result["policy"]["typing_enabled"])
+            self.assertTrue(settings.scheduled_send_enabled)
+            shuffled = await publication_queue_order(
+                QueueOrderIn(queue_order="random", reshuffle=True), self.user, session
+            )
+            seed = shuffled["policy"]["queue_random_seed"]
+            self.assertTrue(seed)
+            reshuffled = await publication_queue_order(
+                QueueOrderIn(queue_order="random", reshuffle=True), self.user, session
+            )
+            self.assertNotEqual(seed, reshuffled["policy"]["queue_random_seed"])
+            self.assertEqual(reshuffled["policy"]["queue_order"], "random")
+            self.assertTrue(reshuffled["policy"]["typing_enabled"])
+            self.assertTrue(settings.scheduled_send_enabled)
 
     async def test_miner_review_never_processes_other_queue_and_direct_is_scoped(self):
         from types import SimpleNamespace
@@ -338,6 +436,266 @@ class LinkImportsTests(unittest.IsolatedAsyncioTestCase):
                 scan.reset_mock()
                 await scan_due_rules(session)
                 scan.assert_not_awaited()
+
+    async def test_shopee_random_search_mixes_terms_and_keeps_unmapped_categories(self):
+        async with self.sessions() as session:
+            rule = MiningRule(
+                user_id=self.user.id,
+                name="Busca variada",
+                marketplace="shopee",
+                enabled=True,
+                categories=[],
+                required_keywords=[],
+                blocked_keywords=[],
+                minimum_discount=0,
+                minimum_sales=0,
+                filters={"category_mode": "random"},
+            )
+            session.add(rule)
+            await session.commit()
+            searched = []
+
+            async def search(filters, _access_token):
+                keywords = filters["required_keywords"]
+                keyword = keywords[0] if keywords else ""
+                searched.append(keyword)
+                if keyword == "busca ampla":
+                    return [
+                        NormalizedProduct(
+                            marketplace="shopee",
+                            external_id="categoria-1",
+                            title="Oferta da categoria um",
+                            image_url="https://example.test/image.jpg",
+                            product_url="https://example.test/categoria-1",
+                            price=Decimal("50"),
+                            category_ids=["101", "999"],
+                        ),
+                        NormalizedProduct(
+                            marketplace="shopee",
+                            external_id="categoria-2",
+                            title="Oferta da categoria dois",
+                            image_url="https://example.test/image.jpg",
+                            product_url="https://example.test/categoria-2",
+                            price=Decimal("50"),
+                            category_ids=["202", "999"],
+                        ),
+                    ]
+                return [NormalizedProduct(
+                    marketplace="shopee",
+                    external_id=keyword,
+                    title=f"Oferta {keyword}",
+                    image_url="https://example.test/image.jpg",
+                    product_url=f"https://example.test/{keyword.replace(' ', '-')}",
+                    price=Decimal("50"),
+                    category_ids=[str(len(searched)), "999"],
+                )]
+
+            with patch("app.services.automation.provider_for") as provider_for:
+                provider_for.return_value.search_offers = AsyncMock(side_effect=search)
+                run = await scan_rule(session, rule, limit=20, force_review=True)
+
+            self.assertEqual(len(searched), 5)
+            self.assertEqual(len(set(searched)), 5)
+            self.assertEqual(run.items_found, 5)
+
+            searched.clear()
+            with patch("app.services.automation.provider_for") as provider_for:
+                provider_for.return_value.search_offers = AsyncMock(side_effect=search)
+                run = await scan_rule(
+                    session,
+                    rule,
+                    limit=20,
+                    force_review=True,
+                    filters={
+                        "search_mode": "filtered",
+                        "search_keywords": [],
+                        "required_keywords": [],
+                        "minimum_discount": 0,
+                        "minimum_sales": 0,
+                        "sort_by": "relevance",
+                    },
+                )
+            self.assertEqual(searched, [""])
+            self.assertEqual(run.status.value, "completed", run.error_message)
+
+            searched.clear()
+            with patch("app.services.automation.provider_for") as provider_for:
+                provider_for.return_value.search_offers = AsyncMock(side_effect=search)
+                run = await scan_rule(
+                    session,
+                    rule,
+                    limit=20,
+                    force_review=True,
+                    filters={
+                        "search_mode": "filtered",
+                        "search_keywords": ["busca ampla"],
+                        "category_name": "Categoria sem ID",
+                        "required_keywords": [],
+                        "minimum_discount": 0,
+                        "minimum_sales": 0,
+                        "sort_by": "relevance",
+                    },
+                )
+            self.assertEqual(searched, ["busca ampla"])
+            self.assertEqual(run.items_found, 2)
+
+    async def test_preferred_seller_search_failure_falls_back_to_normal_search(self):
+        async with self.sessions() as session:
+            rule = MiningRule(
+                user_id=self.user.id,
+                name="Busca qualificada",
+                marketplace="shopee",
+                categories=[],
+                required_keywords=["fone"],
+                blocked_keywords=[],
+                minimum_discount=0,
+                minimum_sales=0,
+            )
+            session.add(rule)
+            await session.commit()
+            product = NormalizedProduct(
+                marketplace="shopee",
+                external_id="shopee-fone-1",
+                title="Fone bluetooth",
+                image_url="https://example.test/fone.jpg",
+                product_url="https://example.test/fone",
+                price=Decimal("50"),
+            )
+            provider = type("Provider", (), {})()
+            provider.search_offers = AsyncMock(
+                side_effect=[MarketplaceError("System Error"), [product]]
+            )
+
+            with patch("app.services.automation.provider_for", return_value=provider):
+                run = await scan_rule(
+                    session,
+                    rule,
+                    force_review=True,
+                    filters={
+                        "search_mode": "filtered",
+                        "required_keywords": ["fone"],
+                        "search_keywords": ["fone"],
+                        "prefer_key_sellers": True,
+                        "sort_by": "featured",
+                        "minimum_discount": 0,
+                        "minimum_sales": 0,
+                    },
+                )
+
+            self.assertEqual(run.status.value, "completed", run.error_message)
+            self.assertEqual(run.items_found, 1)
+            self.assertEqual(len(run.warnings), 1)
+            self.assertIn("System Error", run.warnings[0])
+            self.assertEqual(provider.search_offers.await_count, 2)
+
+    async def test_pasted_shopee_link_generates_review_and_preserves_affiliate_url(self):
+        from app.services.shopee_links import import_link
+        async with self.sessions() as session:
+            imported = ImportedProduct(marketplace="shopee", external_id="999",
+                title="Fone Bluetooth", image_url="https://example.test/a.jpg",
+                product_url="https://shopee.com.br/product/1/999", price=Decimal("50"))
+            url = "https://s.shopee.com.br/example"
+            generated = datetime.now(UTC) - timedelta(hours=1)
+            with patch("app.services.shopee_links.ProductImporter.import_url", new_callable=AsyncMock, return_value=imported):
+                result = await import_link(session, self.user.id, url, generated)
+                repeated = await import_link(session, self.user.id, url, generated)
+            self.assertEqual(result["id"], repeated["id"])
+            candidate = await session.scalar(select(ProductCandidate).where(ProductCandidate.user_id == self.user.id))
+            self.assertEqual(candidate.status, CandidateStatus.pending_review)
+            self.assertEqual(candidate.affiliate_url, url)
+            self.assertIn(url, candidate.message_text)
+            self.assertEqual(await session.scalar(select(func.count()).select_from(PublicationQueue)), 0)
+            candidate.status = CandidateStatus.queued
+            await session.commit()
+            with self.assertRaises(HTTPException) as denied:
+                await import_link(session, self.user.id, url, generated)
+            self.assertEqual(denied.exception.status_code, 409)
+
+    async def test_pasted_shopee_links_reject_foreign_domains_before_fetch(self):
+        from app.services.shopee_links import import_link
+        async with self.sessions() as session:
+            with patch("app.services.shopee_links.ProductImporter.import_url", new_callable=AsyncMock) as fetch:
+                with self.assertRaises(HTTPException):
+                    await import_link(session, self.user.id, "https://example.test/product", datetime.now(UTC))
+                fetch.assert_not_awaited()
+
+    async def test_shopee_accepts_supplement_with_100_sales_despite_old_acceptance_filters(self):
+        async with self.sessions() as session:
+            rule = MiningRule(user_id=self.user.id, name="Teste suplementos", marketplace="shopee",
+                required_keywords=[], blocked_keywords=[], categories=[], minimum_discount=90,
+                minimum_rating=Decimal("5"), minimum_sales=1000, minimum_price=Decimal("500"),
+                maximum_price=Decimal("600"), filters={"delivery_mode": "review"})
+            session.add(rule)
+            await session.commit()
+            provider = type("Provider", (), {"warnings": []})()
+            provider.search_offers = AsyncMock(return_value=[NormalizedProduct(
+                marketplace="shopee", external_id="whey-100", title="Whey chocolate 900g",
+                image_url="https://example.test/a.jpg", product_url="https://example.test/p",
+                price=Decimal("50"), sales_count=100, category_ids=["100629"],
+            )])
+            with patch("app.services.automation.provider_for", return_value=provider):
+                run = await scan_rule(session, rule, force_review=True, filters={
+                    "search_mode": "filtered", "minimum_commission_rate": 90,
+                    "minimum_commission_value": 500, "store": "Outra loja",
+                })
+            self.assertEqual(run.status.value, "completed", run.error_message)
+            self.assertEqual(run.items_accepted, 1)
+
+    async def test_shopee_category_with_missing_database_id_uses_affiliate_id(self):
+        from app.db.base import MarketplaceCategory
+        async with self.sessions() as session:
+            session.add(MarketplaceCategory(
+                marketplace="shopee", slug="beleza", name="Beleza", external_id=None,
+            ))
+            await session.commit()
+            provider = type("Provider", (), {"warnings": []})()
+            provider.search_offers = AsyncMock(return_value=[NormalizedProduct(
+                marketplace="shopee", external_id="beauty-1", title="Perfume Floral",
+                image_url="https://example.test/a.jpg", product_url="https://example.test/p",
+                price=Decimal("50"), sales_count=500, category_ids=["100630"],
+            )])
+            with patch("app.services.automation.provider_for", return_value=provider):
+                result = await run_enabled_rules(MiningRunIn(
+                    search_mode="filtered", marketplace="shopee", category="Beleza",
+                    delivery_mode="review", limit=1,
+                ), self.user, session)
+            self.assertEqual(result["found"], 1)
+            self.assertEqual(result["sent"], 0)
+            self.assertEqual([product["product_url"] for product in result["products"]], ["https://example.test/p"])
+            self.assertEqual(result["products"][0]["title"], "Perfume Floral")
+            sent_filters = provider.search_offers.call_args.args[0]
+            self.assertEqual(sent_filters["product_cat_id"], "100630")
+            self.assertEqual(sent_filters["required_keywords"], [])
+            self.assertEqual(sent_filters["page"], 1)
+
+    async def test_shopee_search_failure_is_recorded_and_returns_gateway_error(self):
+        async with self.sessions() as session:
+            provider = type("Provider", (), {})()
+            provider.search_offers = AsyncMock(
+                side_effect=MarketplaceError("Shopee System Error")
+            )
+
+            with (
+                patch("app.services.automation.provider_for", return_value=provider),
+                self.assertRaises(HTTPException) as caught,
+            ):
+                await run_enabled_rules(
+                    MiningRunIn(
+                        search_mode="filtered",
+                        marketplace="shopee",
+                        product_type="fone",
+                        sort_by="featured",
+                        prefer_key_sellers=True,
+                    ),
+                    self.user,
+                    session,
+                )
+
+            self.assertEqual(caught.exception.status_code, 502)
+            self.assertIn("Shopee System Error", caught.exception.detail)
+            run = await session.scalar(select(ScanRun))
+            self.assertEqual(run.status.value, "failed")
+            self.assertIn("Shopee System Error", run.error_message)
 
     async def test_bad_import_is_saved_and_can_be_retried(self):
         async with self.sessions() as session:

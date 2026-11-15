@@ -1,6 +1,6 @@
 import hashlib
 import logging
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from random import Random
@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, case, func, select, text
+from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import decrypt_token
@@ -16,7 +16,6 @@ from app.db.base import (
     AutomationSettings,
     CandidateStatus,
     LinkImportBatch,
-    MarketplaceCategory,
     MiningRule,
     Offer,
     OfferStatus,
@@ -39,8 +38,9 @@ from app.services.affiliate_lifetime import EXPIRED_MESSAGE, lifetime
 from app.services.automation_destinations import selected_destinations
 from app.services.commissions import estimate_commission
 from app.services.copy import CopyGenerator
-from app.services.marketplaces import NormalizedProduct, provider_for
-from app.services.publication_planning import PublicationPolicy, random_slot
+from app.services.marketplaces import MarketplaceError, NormalizedProduct, provider_for
+from app.services.mining_policy import mining_exclusion
+from app.services.publication_planning import PublicationPolicy, queue_order_key, random_slot
 from app.services.telegram import TelegramDeliveryUnknown, TelegramError, TelegramService
 
 copy_generator = CopyGenerator()
@@ -50,10 +50,12 @@ ACCESSORY_TERMS = (
     "película", "pelicula", "capa", "case", "carregador", "cabo", "suporte",
     "adaptador", "protetor", "capinha", "peça", "peca", "display", "tela",
 )
-POPULAR_PRODUCT_TERMS = (
-    "iphone", "smart tv", "playstation 5", "xbox series", "nintendo switch",
-    "air fryer", "esteira ergométrica", "bicicleta ergométrica", "halteres",
-    "notebook", "smartphone", "robô aspirador",
+POPULAR_PRODUCT_GROUPS = (
+    ("iphone", "smartphone", "notebook"),
+    ("playstation 5", "xbox series", "nintendo switch"),
+    ("smart tv", "robô aspirador"),
+    ("air fryer",),
+    ("esteira ergométrica", "bicicleta ergométrica", "halteres"),
 )
 
 
@@ -142,6 +144,12 @@ def message_for(product: NormalizedProduct, affiliate_url: str | None = None) ->
     return copy_generator.generate(value, affiliate_url)
 
 
+def diverse_search_keywords(scan_number: int, limit: int) -> list[list[str]]:
+    count = min(max(limit, 1), len(POPULAR_PRODUCT_GROUPS))
+    return [[group[(scan_number + index - 1) % len(group)]]
+            for index, group in enumerate(POPULAR_PRODUCT_GROUPS[:count])]
+
+
 async def scan_rule(
     session: AsyncSession,
     rule: MiningRule,
@@ -153,6 +161,9 @@ async def scan_rule(
     run = ScanRun(rule_id=rule.id, user_id=rule.user_id, status=ScanStatus.running)
     session.add(run)
     await session.commit()
+    run_id, rule_id, user_id = run.id, rule.id, rule.user_id
+    run_interval = rule.run_every_minutes
+    scan_warnings = []
     try:
         provider = provider_for(rule.marketplace)
         scan_number = await session.scalar(
@@ -172,13 +183,10 @@ async def scan_rule(
             search_term=filters.get("search_term"),
             only_main_product=filters.get("only_main_product", False),
         )
+        requested_limit = min(max(limit, 1), 200)
         start_page = ((scan_number or 1) - 1) % 10 + 1
-        if effective_rule.search_term and filters.get("sort_by", "relevance") == "relevance":
+        if (effective_rule.search_term or filters.get("product_cat_id")) and filters.get("sort_by", "relevance") == "relevance":
             start_page = 1
-        page_size = min(max(limit, 1), 50)
-        pages = (min(max(limit, 1), 200) + page_size - 1) // page_size
-        products: list[NormalizedProduct] = []
-        seen: set[str] = set()
         automatic_category = (
             str(effective_rule.categories[0])
             if rule.marketplace == "shopee"
@@ -188,75 +196,111 @@ async def scan_rule(
         )
         category_name_filter = filters.get("category_name") or automatic_category
         provider_keywords = list(filters.get("search_keywords", effective_rule.required_keywords))
-        if filters.get("category_mode", "random") == "random" and not provider_keywords:
-            keyword = POPULAR_PRODUCT_TERMS[((scan_number or 1) - 1) % len(POPULAR_PRODUCT_TERMS)]
-            provider_keywords = [keyword]
-            effective_rule.search_term = keyword
         if automatic_category and automatic_category not in provider_keywords:
             provider_keywords.append(automatic_category)
+        diversify_search = (
+            rule.marketplace == "shopee"
+            and not provider_keywords
+            and not effective_rule.search_term
+            and (
+                filters.get("search_mode", "automatic") == "automatic"
+                or filters.get("category_mode") == "random"
+            )
+        )
+        keyword_searches = (
+            diverse_search_keywords(scan_number or 1, requested_limit)
+            if diversify_search else [provider_keywords]
+        )
+        query_limit = (requested_limit + len(keyword_searches) - 1) // len(keyword_searches)
+        page_size = min(max(query_limit, 1), 50)
+        pages = (query_limit + page_size - 1) // page_size
         sort_by = filters.get("sort_by", "relevance")
         shopee_list_type = 2 if sort_by == "featured" else 0
         shopee_sort_type = 2 if sort_by in {"popular", "sales"} else 1
-        if (
-            rule.marketplace == "shopee"
-            and filters.get("prefer_key_sellers")
-            and sort_by != "relevance"
-        ):
-            preferred = await provider.search_offers(
-                {
-                    "required_keywords": provider_keywords,
-                    "shop_id": filters.get("shop_id"),
-                    "product_cat_id": filters.get("product_cat_id") or (
-                        effective_rule.categories[0]
-                        if rule.marketplace == "shopee"
-                        and effective_rule.categories
-                        and str(effective_rule.categories[0]).isdigit()
-                        else None
-                    ),
-                    "is_key_seller": True,
-                    "limit": min(page_size, 20),
-                    "page": 1,
-                    "list_type": shopee_list_type,
-                    "sort_type": shopee_sort_type,
-                },
-                "",
-            )
-            for product in preferred:
-                seen.add(product.external_id)
-                products.append(product)
-        for page_offset in range(pages):
-            batch = await provider.search_offers(
-                {
-                    "categories": effective_rule.categories,
-                    "required_keywords": provider_keywords,
-                    "shop_id": filters.get("shop_id"),
-                    "product_cat_id": filters.get("product_cat_id"),
-                    "limit": page_size,
-                    "page": start_page + page_offset,
-                    "list_type": shopee_list_type,
-                    "sort_type": shopee_sort_type if sort_by in {"relevance", "popular", "sales", "featured", "recent"} else 5,
-                },
-                "",
-            )
-            for product in batch:
-                if product.external_id not in seen:
-                    seen.add(product.external_id)
-                    products.append(product)
-            if len(batch) < page_size:
+        result_sets: list[list[NormalizedProduct]] = []
+        for keywords in keyword_searches:
+            results: list[NormalizedProduct] = []
+            if (
+                rule.marketplace == "shopee"
+                and filters.get("prefer_key_sellers")
+                and sort_by != "relevance"
+            ):
+                try:
+                    results.extend(await provider.search_offers(
+                        {
+                            "required_keywords": keywords,
+                            "shop_id": filters.get("shop_id"),
+                            "product_cat_id": filters.get("product_cat_id") or (
+                                effective_rule.categories[0]
+                                if rule.marketplace == "shopee"
+                                and effective_rule.categories
+                                and str(effective_rule.categories[0]).isdigit()
+                                else None
+                            ),
+                            "is_key_seller": True,
+                            "limit": min(page_size, 20),
+                            "page": 1,
+                            "list_type": shopee_list_type,
+                            "sort_type": shopee_sort_type,
+                        },
+                        "",
+                    ))
+                except MarketplaceError as exc:
+                    warning = (
+                        "A busca preferencial por vendedores qualificados falhou; "
+                        f"a busca normal foi mantida. Motivo: {exc}"
+                    )
+                    scan_warnings.append(warning)
+                    logging.warning("Shopee preferred-seller search failed: %s", exc)
+            for page_offset in range(pages):
+                batch = await provider.search_offers(
+                    {
+                        "categories": effective_rule.categories,
+                        "required_keywords": keywords,
+                        "shop_id": filters.get("shop_id"),
+                        "product_cat_id": filters.get("product_cat_id"),
+                        "catalog_fallback_unfiltered": diversify_search,
+                        "limit": page_size,
+                        "page": start_page + page_offset,
+                        "list_type": shopee_list_type,
+                        "sort_type": shopee_sort_type if sort_by in {"relevance", "popular", "sales", "featured", "recent"} else 5,
+                    },
+                    "",
+                )
+                results.extend(batch)
+                if diversify_search and getattr(provider, "_keyword_unavailable", False) is True:
+                    # Rotation terms are suggestions, not user filters. When Shopee's
+                    # search fails, mine the general catalog rather than intersecting
+                    # five unrelated terms against the same tiny cached page.
+                    results = []
+                    for catalog_offset in range((requested_limit + 49) // 50):
+                        catalog_batch = await provider.search_offers({
+                            "limit": 50, "page": start_page + catalog_offset,
+                            "list_type": shopee_list_type, "sort_type": shopee_sort_type,
+                            "shop_id": filters.get("shop_id"),
+                            "product_cat_id": filters.get("product_cat_id"),
+                        }, "")
+                        results.extend(catalog_batch)
+                        if len(catalog_batch) < 50:
+                            break
+                    break
+                if len(batch) < page_size:
+                    break
+            result_sets.append(results)
+            if diversify_search and getattr(provider, "_keyword_unavailable", False) is True:
+                scan_warnings.append("A mineração automática usou o catálogo geral, mantendo o bloqueio de alimentos comuns, permitindo suplementos de academia e exigindo no mínimo 100 vendas por produto.")
                 break
+        products: list[NormalizedProduct] = []
+        seen: set[str] = set()
+        for result_index in range(max((len(results) for results in result_sets), default=0)):
+            for results in result_sets:
+                if result_index < len(results):
+                    product = results[result_index]
+                    if product.external_id not in seen:
+                        seen.add(product.external_id)
+                        products.append(product)
         if rule.marketplace == "shopee" and category_name_filter:
             product_cat_id = filters.get("product_cat_id")
-            if not product_cat_id:
-                roots = [product.category_ids[0] for product in products if product.category_ids]
-                product_cat_id = Counter(roots).most_common(1)[0][0] if roots else None
-                category = (await session.execute(select(MarketplaceCategory).where(
-                    MarketplaceCategory.marketplace == "shopee",
-                    MarketplaceCategory.name == category_name_filter,
-                ))).scalar_one_or_none()
-                if category and product_cat_id:
-                    category.external_id = product_cat_id
-                if automatic_category and product_cat_id:
-                    rule.categories = [str(product_cat_id)]
             if product_cat_id:
                 products = [
                     product for product in products if str(product_cat_id) in product.category_ids
@@ -293,8 +337,20 @@ async def scan_rule(
         accepted_count = 0
         rejection_reasons: Counter[str] = Counter()
         candidate_ids: list[str] = []
+        acceptance_rule = effective_rule
+        if rule.marketplace == "shopee":
+            # Search controls still locate products; they are not acceptance gates.
+            acceptance_rule = SimpleNamespace(**{
+                **vars(effective_rule), "minimum_discount": 0, "minimum_rating": None,
+                "minimum_price": None, "maximum_price": None, "minimum_sales": 100,
+                "categories": [], "store": None,
+            })
         for marketplace_rank, product in enumerate(products, start=1):
-            score, details, accepted = score_product(product, effective_rule)
+            exclusion = mining_exclusion(product)
+            if exclusion:
+                rejection_reasons[exclusion] += 1
+                continue
+            score, details, accepted = score_product(product, acceptance_rule)
             details["marketplace_rank"] = marketplace_rank
             if not accepted or (
                 not force_review
@@ -305,11 +361,11 @@ async def scan_rule(
                     rejection_reasons["Termo bloqueado"] += 1
                 elif details["missing_keywords"]:
                     rejection_reasons["Não corresponde à busca"] += 1
-                elif (product.sales_count or 0) < effective_rule.minimum_sales:
+                elif (product.sales_count or 0) < acceptance_rule.minimum_sales:
                     rejection_reasons["Poucas vendas"] += 1
-                elif effective_rule.minimum_rating is not None and (
+                elif acceptance_rule.minimum_rating is not None and (
                     product.rating or Decimal(0)
-                ) < effective_rule.minimum_rating:
+                ) < acceptance_rule.minimum_rating:
                     rejection_reasons["Avaliação baixa"] += 1
                 elif score < (automation_settings.minimum_offer_score if automation_settings else 0):
                     rejection_reasons["Score de relevância baixo"] += 1
@@ -322,8 +378,8 @@ async def scan_rule(
             )
             commission_rate = commission.direct_rate if commission else product.commission_rate
             commission_value = commission.direct_value if commission else estimated_return(product)
-            minimum_commission_rate = filters.get("minimum_commission_rate")
-            minimum_commission_value = filters.get("minimum_commission_value")
+            minimum_commission_rate = filters.get("minimum_commission_rate") if rule.marketplace != "shopee" else None
+            minimum_commission_value = filters.get("minimum_commission_value") if rule.marketplace != "shopee" else None
             if minimum_commission_rate is not None and (
                 commission_rate is None or commission_rate < minimum_commission_rate
             ):
@@ -439,6 +495,10 @@ async def scan_rule(
         rule.next_run_at = rule.last_run_at + timedelta(minutes=rule.run_every_minutes)
         run.status, run.items_found, run.items_accepted = ScanStatus.completed, len(products), accepted_count
         run.candidate_ids = candidate_ids
+        provider_warnings = getattr(provider, "warnings", [])
+        if isinstance(provider_warnings, list):
+            scan_warnings.extend(provider_warnings)
+        run.warnings = list(dict.fromkeys(scan_warnings))
         run.finished_at = datetime.now(UTC)
         session.add(SystemEvent(user_id=rule.user_id, code="SCAN_COMPLETED",
             message=f"Busca da {rule.marketplace} concluída",
@@ -448,14 +508,19 @@ async def scan_rule(
         return run
     except Exception as exc:
         await session.rollback()
-        run = await session.get(ScanRun, run.id)
-        run.status, run.error_message, run.finished_at = ScanStatus.failed, str(exc), datetime.now(UTC)
-        rule = await session.get(MiningRule, rule.id)
-        rule.next_run_at = datetime.now(UTC) + timedelta(minutes=rule.run_every_minutes)
-        session.add(SystemEvent(user_id=rule.user_id, severity="error", code="SCAN_FAILED",
-            message="Falha ao minerar ofertas", details={"rule_id": str(rule.id), "error": str(exc)}))
+        logging.exception("Failed to scan marketplace rule %s", rule_id)
+        failed_run = await session.get(ScanRun, run_id)
+        failed_rule = await session.get(MiningRule, rule_id)
+        if failed_run is None or failed_rule is None:
+            raise RuntimeError("Não foi possível registrar a falha da mineração.") from exc
+        failed_run.status = ScanStatus.failed
+        failed_run.error_message = str(exc)
+        failed_run.finished_at = datetime.now(UTC)
+        failed_rule.next_run_at = datetime.now(UTC) + timedelta(minutes=run_interval)
+        session.add(SystemEvent(user_id=user_id, severity="error", code="SCAN_FAILED",
+            message="Falha ao minerar ofertas", details={"rule_id": str(rule_id), "error": str(exc)}))
         await session.commit()
-        return run
+        return failed_run
 
 
 async def scan_due_rules(session: AsyncSession) -> int:
@@ -706,12 +771,48 @@ async def process_publication_queue(
     preference = case((Product.marketplace == AutomationSettings.publication_policy["preferred_marketplace"].as_string(), 1), else_=0)
     query = query.join(Offer, Offer.id == PublicationQueue.offer_id).join(Product, Product.id == Offer.product_id).outerjoin(
         AutomationSettings, AutomationSettings.user_id == PublicationQueue.user_id)
-    items = (await session.scalars(
-        query.order_by(PublicationQueue.priority.desc(), preference.desc(), PublicationQueue.available_at, PublicationQueue.created_at)
+    rows = (await session.execute(
+        query.add_columns(
+            Offer.price_snapshot,
+            Product.title,
+            Product.category,
+            Product.marketplace,
+            AutomationSettings.publication_policy,
+        )
+        .order_by(
+            PublicationQueue.priority.desc(),
+            preference.desc(),
+            PublicationQueue.available_at,
+            PublicationQueue.created_at,
+        )
         .limit(1000)
     )).all()
+    grouped = defaultdict(list)
+    for row in rows:
+        item, price, title, category, marketplace, raw_policy = row
+        raw_policy = raw_policy or {}
+        preferred = raw_policy.get("preferred_marketplace", "none") == marketplace
+        group = (item.user_id, item.priority, preferred)
+        order = raw_policy.get("queue_order", "fifo")
+        grouped[group].append((
+            queue_order_key(order, price, title, item.id, category or "", raw_policy.get("queue_random_seed", "")),
+            item.available_at,
+            item.created_at,
+            item.id,
+        ))
+    rank_by_id = {}
+    for ranked in grouped.values():
+        for rank, (_, _, _, identity) in enumerate(sorted(ranked)):
+            rank_by_id[identity] = rank
+    rows.sort(key=lambda row: (
+        -row[0].priority,
+        -int((row[5] or {}).get("preferred_marketplace", "none") == row[4]),
+        rank_by_id[row[0].id],
+        row[0].available_at,
+        row[0].created_at,
+    ))
     sent = 0
-    for initial in items:
+    for initial, _, _, _, _, _ in rows:
         if sent >= min(max(limit, 1), 50):
             break
         # Earlier iterations commit; reacquire each row before sending it.
@@ -730,6 +831,8 @@ async def process_publication_queue(
         in_flight = await session.scalar(select(PublicationQueue.id).where(
             PublicationQueue.bot_id == item.bot_id,
             PublicationQueue.status == QueueStatus.processing,
+            or_(PublicationQueue.locked_at.is_(None),
+                PublicationQueue.locked_at > now - timedelta(minutes=5)),
         ).limit(1))
         if in_flight:
             item.last_error = "Aguardando a confirmação de outro envio deste bot. Confira os itens em andamento."

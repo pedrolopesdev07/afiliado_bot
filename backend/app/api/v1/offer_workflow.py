@@ -2,7 +2,7 @@
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, HttpUrl, model_validator
@@ -42,6 +42,7 @@ from app.services.automation import process_publication_queue
 from app.services.publication_planning import (
     PublicationPlan,
     PublicationPolicy,
+    QueueOrder,
     resolve_plan,
     validate_rhythm_profiles,
 )
@@ -65,6 +66,39 @@ async def clear_expired_queue(user: User = Depends(current_user),
             ).values(status="cancelled").returning(model.id))
             cleared += len(result.all())
         await session.commit()
+    return {"cleared": cleared}
+
+
+@router.post("/publication-queue/clear-failed")
+async def clear_failed_queue(user: User = Depends(current_user),
+                             session: AsyncSession = Depends(get_session)):
+    cleared = 0
+    for model in (PublicationQueue, WhatsAppPublication):
+        result = await session.execute(update(model).where(
+            model.user_id == user.id, model.status == "failed",
+        ).values(status="cancelled").returning(model.id))
+        cleared += len(result.all())
+    await session.commit()
+    return {"cleared": cleared}
+
+
+@router.post("/publication-queue/clear-uncertain")
+async def clear_uncertain_queue(user: User = Depends(current_user),
+                                session: AsyncSession = Depends(get_session)):
+    cutoff = datetime.now(UTC) - timedelta(minutes=5)
+    cleared = 0
+    for model, started, error in (
+        (PublicationQueue, PublicationQueue.locked_at, "last_error"),
+        (WhatsAppPublication, WhatsAppPublication.started_at, "error"),
+    ):
+        result = await session.execute(update(model).where(
+            model.user_id == user.id, model.status == "processing", started <= cutoff,
+        ).values(**{
+            "status": "cancelled",
+            error: "Removida da fila pelo usuário. Resultado do envio permanece incerto; sem reenvio automático.",
+        }).returning(model.id).execution_options(synchronize_session="fetch"))
+        cleared += len(result.all())
+    await session.commit()
     return {"cleared": cleared}
 
 
@@ -183,6 +217,24 @@ async def publication_settings(data: PublicationSettingsIn, user: User = Depends
             setattr(batch, key, value)
     # This control governs the continuous queue, not a previous scheduled job.
     settings.scheduled_send_enabled = False
+    await session.commit()
+    return settings_out(settings)
+
+
+class QueueOrderIn(BaseModel):
+    queue_order: QueueOrder
+    reshuffle: bool = False
+
+
+@router.patch("/publication-settings/order")
+async def publication_queue_order(data: QueueOrderIn, user: User = Depends(current_user),
+                                  session: AsyncSession = Depends(get_session)):
+    settings = await settings_for(user, session)
+    settings.publication_policy = {
+        **(settings.publication_policy or {}),
+        "queue_order": "random" if data.reshuffle else data.queue_order,
+        **({"queue_random_seed": uuid4().hex} if data.reshuffle else {}),
+    }
     await session.commit()
     return settings_out(settings)
 
@@ -306,6 +358,8 @@ async def publication_queue(user: User = Depends(current_user), session: AsyncSe
              **lifetime(offer, product.marketplace),
              "offer_id": offer.id, "affiliate_url": offer.affiliate_url,
              "id": q.id, "title": product.title, "marketplace": product.marketplace,
+             "category": product.category, "current_price": offer.price_snapshot,
+             "created_at": q.created_at,
              "destination": dest.name, "message_text": offer.edited_text or offer.generated_text,
              "status": q.status, "error": q.last_error, "priority": q.priority,
              "link_batch_id": q.link_batch_id, "available_at": q.available_at,
@@ -322,6 +376,8 @@ async def publication_queue(user: User = Depends(current_user), session: AsyncSe
     for q, account, dest, product, offer in wa_rows:
         reason, eligible = await automation_delay(session, account, q) if q.status == "pending" else (None, None)
         result.append({**lifetime(offer, product.marketplace), "offer_id": offer.id, "affiliate_url": offer.affiliate_url, "id": q.id, "channel": "whatsapp", "title": product.title, "marketplace": product.marketplace,
+            "category": product.category, "current_price": offer.price_snapshot,
+            "created_at": q.created_at, "available_at": q.scheduled_for,
             "destination": dest.name, "message_text": q.text, "status": "completed" if q.status == "sent" else q.status,
             "error": q.error, "priority": q.priority, "link_batch_id": None,
             "scheduled_for": q.scheduled_for, "expires_at": q.expires_at,

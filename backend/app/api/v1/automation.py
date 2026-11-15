@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,9 +48,22 @@ from app.services.automation import (
 from app.services.automation_destinations import selected_destinations
 from app.services.commissions import estimate_commission
 from app.services.marketplaces import NormalizedProduct
+from app.services.shopee_categories import category_id
 from app.services.publication_planning import plan_candidate_queue, resolve_plan
 
 router = APIRouter()
+
+
+class ShopeeLinkIn(BaseModel):
+    url: str = Field(min_length=1, max_length=2048)
+    generated_at: AffiliateGeneratedAt
+
+
+@router.post("/marketplaces/shopee/import-link")
+async def import_shopee_link(data: ShopeeLinkIn, user: User = Depends(current_user),
+                            session: AsyncSession = Depends(get_session)):
+    from app.services.shopee_links import import_link
+    return await import_link(session, user.id, data.url.strip(), data.generated_at)
 
 
 @router.post("/marketplaces/shopee/complete-pending")
@@ -422,6 +436,7 @@ async def run_enabled_rules(
         await session.commit()
     found = accepted = 0
     failures = []
+    warnings = []
     scan_filters = None
     if filtered and data:
         category = None
@@ -433,14 +448,16 @@ async def run_enabled_rules(
             ))).scalar_one_or_none()
         keywords = [data.product_type] if data.product_type else []
         search_keywords = list(keywords)
-        if data.category and not data.product_type and not (category and category.external_id):
-            search_keywords.append(data.category)
+        selected_category_id = category_id(category) if category else None
+        if data.category and not data.product_type and not selected_category_id:
+            search_keywords.append("plus size" if category and category.slug == "roupas-plus-size" else data.category)
         scan_filters = {
+            "search_mode": data.search_mode,
             "required_keywords": keywords,
             "search_keywords": search_keywords,
             "categories": [],
             "category_name": data.category,
-            "product_cat_id": category.external_id if category else None,
+            "product_cat_id": selected_category_id,
             "store": data.store,
             "shop_id": data.store if data.store and data.store.isdigit() else None,
             "minimum_price": data.minimum_price,
@@ -464,6 +481,7 @@ async def run_enabled_rules(
         found += run.items_found
         accepted += run.items_accepted
         candidate_ids.extend(getattr(run, "candidate_ids", []))
+        warnings.extend(getattr(run, "warnings", []))
         if run.status.value == "failed":
             failures.append({"rule_id": str(rule.id), "name": rule.name, "error": run.error_message})
     if len(failures) == len(rules):
@@ -486,9 +504,18 @@ async def run_enabled_rules(
                                                      candidate_id=candidate.id, force=True)
     elif not force_review:
         sent = await process_publication_queue(session, user_id=user.id)
+    mined_candidates = (await session.scalars(select(ProductCandidate).where(
+        ProductCandidate.user_id == user.id,
+        ProductCandidate.id.in_([UUID(identity) for identity in dict.fromkeys(candidate_ids)]),
+    ))).all() if candidate_ids else []
+    by_id = {str(item.id): item for item in mined_candidates}
     return {
+        "products": [{"id": identity, "title": by_id[identity].title,
+                      "product_url": by_id[identity].product_url}
+                     for identity in dict.fromkeys(candidate_ids) if identity in by_id],
         "rules_run": len(rules), "found": found, "accepted": accepted,
         "failures": failures, "created_default": created_default,
+        "warnings": warnings,
         "sent": sent, "requested_limit": limit, "force_review": force_review,
         "search_mode": data.search_mode if data else "automatic",
         "candidate_ids": candidate_ids,

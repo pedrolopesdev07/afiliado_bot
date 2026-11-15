@@ -3,7 +3,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import func, select
+from sqlalchemy import func, select, union_all
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -28,6 +28,7 @@ from app.db.base import (
     TelegramBot,
     TelegramDestination,
     User,
+    WhatsAppPublication,
 )
 from app.db.session import get_session
 from app.schemas import (
@@ -47,6 +48,7 @@ from app.schemas import (
     UserOut,
 )
 from app.services.affiliate_lifetime import expired_offer_count, require_valid_link
+from app.services.commissions import apply_offer_commission, estimate_commissions
 from app.services.copy import CopyGenerator
 from app.services.product_import import ProductImporter, ProductImportError
 from app.services.telegram import TelegramDeliveryUnknown, TelegramError, TelegramService
@@ -328,6 +330,7 @@ async def create_offer(
         status=OfferStatus.ready,
     )
     session.add(offer)
+    await apply_offer_commission(session, offer, p)
     await session.commit()
     return (
         await session.execute(
@@ -376,6 +379,7 @@ async def import_offer(
         status=OfferStatus.ready,
     )
     session.add(offer)
+    await apply_offer_commission(session, offer, product)
     await session.commit()
     return (
         await session.execute(
@@ -489,20 +493,63 @@ async def dashboard(
         raise HTTPException(422, "Período inválido. Use 1, 7, 15, 30 ou 365 dias.")
 
     cutoff = datetime.now(UTC) - timedelta(days=days)
-    publications_query = (
+    sent_publications = union_all(
         select(
-            func.count(Publication.id),
-            func.coalesce(func.sum(Offer.estimated_direct_commission), Decimal("0.00")),
+            Publication.offer_id.label("offer_id"),
+            Publication.sent_at.label("sent_at"),
         )
         .join(Offer, Offer.id == Publication.offer_id)
         .join(TelegramBot, TelegramBot.id == Publication.bot_id)
         .where(
             TelegramBot.user_id == user.id,
             Publication.status == PublicationStatus.sent,
-            Publication.sent_at >= cutoff,
+        ),
+        select(
+            WhatsAppPublication.offer_id.label("offer_id"),
+            WhatsAppPublication.sent_at.label("sent_at"),
+        ).where(
+            WhatsAppPublication.user_id == user.id,
+            WhatsAppPublication.status == "sent",
+        ),
+    ).subquery()
+    publication_count = await session.scalar(
+        select(func.count()).select_from(sent_publications).where(
+            sent_publications.c.sent_at >= cutoff
         )
     )
-    publication_count, potential_commission = (await session.execute(publications_query)).one()
+    sent_offers = (
+        select(sent_publications.c.offer_id.label("offer_id"))
+        .where(sent_publications.c.sent_at >= cutoff)
+        .distinct()
+        .subquery()
+    )
+    offer_commissions = (
+        await session.execute(
+            select(
+                Offer.estimated_direct_commission,
+                Offer.price_snapshot,
+                Product.marketplace,
+                Product.title,
+                Product.category,
+            )
+            .join(Product, Product.id == Offer.product_id)
+            .join(sent_offers, sent_offers.c.offer_id == Offer.id)
+        )
+    ).all()
+    potential_commission = Decimal("0.00")
+    missing_mercado_livre = []
+    unestimated_offers = 0
+    for commission, price, marketplace, title, category in offer_commissions:
+        if commission is not None:
+            potential_commission += commission
+        elif marketplace == "mercado_livre":
+            missing_mercado_livre.append((price, title, category))
+        else:
+            unestimated_offers += 1
+    estimates = await estimate_commissions(session, missing_mercado_livre)
+    potential_commission += sum(
+        (estimate.direct_value for estimate in estimates), Decimal("0.00")
+    )
 
     async def count(stmt):
         return await session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
@@ -512,17 +559,8 @@ async def dashboard(
         "period_days": days,
         "bots": await count(select(TelegramBot.id).where(TelegramBot.user_id == user.id)),
         "destinations": await count(select(TelegramDestination.id).where(TelegramDestination.user_id == user.id)),
-        "offers": await count(
-            select(Offer.id)
-            .join(Publication)
-            .join(TelegramBot)
-            .where(
-                TelegramBot.user_id == user.id,
-                Publication.status == PublicationStatus.sent,
-                Publication.sent_at >= cutoff,
-            )
-            .distinct()
-        ),
+        "offers": await session.scalar(select(func.count()).select_from(sent_offers)) or 0,
         "publications": publication_count,
         "potential_commission": potential_commission,
+        "unestimated_offers": unestimated_offers,
     }

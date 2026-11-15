@@ -1,13 +1,15 @@
 from datetime import UTC, datetime, timedelta
+from secrets import compare_digest
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import current_user
+from app.core.config import get_settings
 from app.db.base import (
     Offer,
     Product,
@@ -25,25 +27,42 @@ from app.services.whatsapp import account_stats, bridge, eligibility, send_now, 
 router = APIRouter(prefix="/whatsapp", tags=["WhatsApp"])
 
 
+class MemberJoinedIn(BaseModel):
+    account_id: UUID
+    group_id: str = Field(pattern=r"^[0-9-]+@g\.us$", max_length=100)
+    event_id: UUID
+
+
+@router.get("/internal/welcome-groups/{account_id}")
+async def welcome_groups(account_id: UUID, authorization: str = Header(default=""),
+                         session=Depends(get_session)):
+    token = get_settings().whatsapp_bridge_token
+    if not token or not compare_digest(authorization, f"Bearer {token}"):
+        raise HTTPException(401, "Nao autorizado.")
+    groups = (await session.scalars(select(WhatsAppDestination.group_id).join(
+        WhatsAppAccount, WhatsAppAccount.id == WhatsAppDestination.account_id
+    ).where(
+        WhatsAppDestination.account_id == account_id,
+        WhatsAppDestination.user_id == WhatsAppAccount.user_id,
+        WhatsAppDestination.active.is_(True),
+        WhatsAppDestination.selected.is_(True),
+        WhatsAppAccount.enabled.is_(True),
+    ))).all()
+    return {"group_ids": list(groups)}
+
+
+@router.post("/internal/member-joined")
+async def member_joined(data: MemberJoinedIn, authorization: str = Header(default=""),
+                        session=Depends(get_session)):
+    token = get_settings().whatsapp_bridge_token
+    if not token or not compare_digest(authorization, f"Bearer {token}"):
+        raise HTTPException(401, "Não autorizado.")
+    from app.services.whatsapp import send_join_offer
+    return await send_join_offer(session, data.account_id, data.group_id, str(data.event_id))
+
+
 class AccountIn(BaseModel):
     nickname: str = Field(min_length=1, max_length=100)
-
-
-class ConfigIn(BaseModel):
-    enabled: bool
-    daily_limit: int = Field(ge=1, le=1000)
-    hourly_limit: int = Field(ge=1, le=100)
-    min_interval_seconds: int = Field(ge=30, le=86400)
-    start_hour: int = Field(ge=0, le=23)
-    end_hour: int = Field(ge=0, le=23)
-    restricted_until: datetime | None = None
-
-    @field_validator("restricted_until")
-    @classmethod
-    def timezone_required(cls, value):
-        if value and value.tzinfo is None:
-            raise ValueError("Informe a data com fuso horário.")
-        return value
 
 
 async def owned(session, identity, user):
@@ -61,10 +80,8 @@ async def accounts(user=Depends(current_user), session=Depends(get_session)):
     for a in rows:
         stats = await account_stats(session, a)
         result.append({"id": a.id, "nickname": a.nickname, "phone_number": a.phone_number,
-                       "status": a.status, "enabled": a.enabled, "daily_limit": a.daily_limit,
-                       "hourly_limit": a.hourly_limit, "min_interval_seconds": a.min_interval_seconds,
-                       "start_hour": a.start_hour, "end_hour": a.end_hour,
-                       "restricted_until": a.restricted_until, "last_connected_at": a.last_connected_at,
+                       "status": a.status, "enabled": a.enabled,
+                       "last_connected_at": a.last_connected_at,
                        "stats": stats, "delay_reason": eligibility(a, stats)})
     return result
 
@@ -75,21 +92,10 @@ async def create_account(data: AccountIn, user=Depends(current_user), session=De
     rows = (await session.scalars(select(WhatsAppAccount.id).where(WhatsAppAccount.user_id == user.id))).all()
     if len(rows) >= 4:
         raise HTTPException(422, "O painel suporta até quatro números por conta.")
-    row = WhatsAppAccount(user_id=user.id, nickname=data.nickname.strip())
+    row = WhatsAppAccount(user_id=user.id, nickname=data.nickname.strip(), enabled=True)
     session.add(row)
     await session.commit()
     return {"id": row.id}
-
-
-@router.patch("/accounts/{identity}")
-async def configure(identity: UUID, data: ConfigIn, user=Depends(current_user), session=Depends(get_session)):
-    row = await owned(session, identity, user)
-    if aware(row.restricted_until) != data.restricted_until:
-        session.add(WhatsAppEvent(account_id=row.id, kind="manual_restriction", detail=f"Restrição informada pelo usuário: {data.restricted_until or 'removida'}"))
-    for key, value in data.model_dump().items():
-        setattr(row, key, value)
-    await session.commit()
-    return {"saved": True}
 
 
 @router.delete("/accounts/{identity}", status_code=204)
@@ -107,8 +113,11 @@ async def remove_account(identity: UUID, user=Depends(current_user), session=Dep
 
 @router.post("/accounts/{identity}/connect")
 async def connect(identity: UUID, user=Depends(current_user), session=Depends(get_session)):
-    await owned(session, identity, user)
-    return await bridge("POST", f"/accounts/{identity}/connect")
+    row = await owned(session, identity, user)
+    result = await bridge("POST", f"/accounts/{identity}/connect")
+    row.enabled = True
+    await session.commit()
+    return result
 
 
 @router.get("/accounts/{identity}/connection")
@@ -198,9 +207,8 @@ async def make_plan(data, user, session):
     allocated = {}
     plan = []
     for group in dict.fromkeys(data.group_ids):
-        options = [(d, a) for d, a in rows if d.group_id == group and a.enabled and a.status == "connected" and not stats[a.id]["restricted"]]
-        options.sort(key=lambda pair: (-(stats[pair[1].id]["capacity_24h"] - allocated.get(pair[1].id, 0)),
-                                       stats[pair[1].id]["load_percent"], str(pair[1].id)))
+        options = [(d, a) for d, a in rows if d.group_id == group and a.enabled and a.status == "connected"]
+        options.sort(key=lambda pair: (stats[pair[1].id]["pending"] + allocated.get(pair[1].id, 0), str(pair[1].id)))
         if not options:
             plan.append({"group_id": group, "blocked": "Nenhum número conectado e habilitado neste grupo."})
             continue
@@ -209,7 +217,7 @@ async def make_plan(data, user, session):
         plan.append({"group_id": group, "destination_id": dest.id, "destination": dest.name,
                      "account_id": account.id, "account": account.nickname,
                      "delay_reason": eligibility(account, stats[account.id]),
-                     "capacity_24h": stats[account.id]["capacity_24h"], "blocked": None})
+                     "blocked": None})
     return plan
 
 

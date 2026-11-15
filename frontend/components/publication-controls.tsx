@@ -1,6 +1,7 @@
 "use client";
 
 import { DestinationPicker } from "@/components/destination-picker";
+import type { QueueOrder } from "@/lib/publication-order";
 
 export type BotChoice = { id: string; name: string; active: boolean; channel?: "whatsapp" };
 export type GroupChoice = {
@@ -15,6 +16,8 @@ export type RhythmProfile = {
   start: number; end: number; weekdays: number[]; repeat: number; all_day: boolean;
 };
 export type PublicationPolicy = {
+  queue_order?: QueueOrder;
+  queue_random_seed?: string;
   random_mode?: "interval" | "hour" | "day";
   random_posts?: number;
   typing_enabled?: boolean;
@@ -55,6 +58,7 @@ export const weekDays = [
   "Domingo",
 ];
 export const defaultPolicy: PublicationPolicy = {
+  queue_order: "fifo",
   bot_id: null,
   destination_ids: [],
   preferred_marketplace: "none",

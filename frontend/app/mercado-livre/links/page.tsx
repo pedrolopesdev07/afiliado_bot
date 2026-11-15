@@ -329,7 +329,16 @@ export default function AffiliateLinks() {
                   ? "Limpar seleção"
                   : "Selecionar todas as mensagens"}
               </button>
-            </div><OfferRouting key={batchId} offerIds={items.filter(item => selected.includes(item.id) && item.offer_id).map(item => item.offer_id!)} disabled={busy || unsaved}/>
+            </div><OfferRouting
+              key={batchId}
+              offerIds={items.filter(item => selected.includes(item.id) && item.offer_id).map(item => item.offer_id!)}
+              offerNames={Object.fromEntries(
+                items
+                  .filter(item => selected.includes(item.id) && item.offer_id)
+                  .map(item => [item.offer_id!, item.title || item.url]),
+              )}
+              disabled={busy || unsaved}
+            />
             {unsaved && (
               <p className="status-warn text-sm">
                 Salve ou descarte suas edições antes de publicar ou trocar de

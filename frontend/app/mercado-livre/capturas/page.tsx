@@ -247,7 +247,7 @@ export default function CapturesPage() {
           <ArrowLeft size={17} /> Voltar ao minerador
         </Link>
         <a
-          href="/extensions/ofertabot-mercado-livre.zip"
+          href="/extensions/ofertabot-mercado-livre.zip?v=1.4.1"
           download
           className="btn-secondary"
         >

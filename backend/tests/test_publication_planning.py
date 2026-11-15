@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
@@ -8,6 +9,7 @@ from app.services.publication_planning import (
     PublicationPlan,
     PublicationPolicy,
     RhythmProfile,
+    queue_order_key,
     resolve_plan,
     validate_rhythm_profiles,
 )
@@ -64,6 +66,32 @@ def test_weekday_policy_cannot_be_empty_or_out_of_range():
     assert PublicationPolicy(allowed_weekdays=[2, 0, 2]).allowed_weekdays == [0, 2]
 
 
+def test_queue_order_defaults_and_validates():
+    assert PublicationPolicy().queue_order == "fifo"
+    for order in ("random", "price_asc", "price_desc", "masculine", "feminine"):
+        assert PublicationPolicy(queue_order=order).queue_order == order
+    with pytest.raises(ValidationError):
+        PublicationPolicy(queue_order="unknown")
+
+
+def test_queue_order_keys_prioritize_prices_gender_and_stable_randomness():
+    assert queue_order_key("price_asc", Decimal("10"), "Produto", "1") < queue_order_key(
+        "price_asc", Decimal("20"), "Produto", "2"
+    )
+    assert queue_order_key("price_desc", Decimal("20"), "Produto", "1") < queue_order_key(
+        "price_desc", Decimal("10"), "Produto", "2"
+    )
+    assert queue_order_key("masculine", Decimal("10"), "Camisa masculina", "1") < queue_order_key(
+        "masculine", Decimal("10"), "Bolsa", "2"
+    )
+    assert queue_order_key("feminine", Decimal("10"), "Calçado", "1", "Moda feminina") < queue_order_key(
+        "feminine", Decimal("10"), "Calçado", "2"
+    )
+    assert queue_order_key("random", None, "", "same") == queue_order_key(
+        "random", None, "", "same"
+    )
+
+
 def test_custom_rhythm_profiles_roundtrip_and_validation():
     profile = dict(name=" Weekend ", min=15, max=45, hour=10, day=50,
                    start=480, end=1200, weekdays=[6, 5, 5], repeat=30)
@@ -76,3 +104,11 @@ def test_custom_rhythm_profiles_roundtrip_and_validation():
             PublicationPolicy(rhythm_profiles=[{**profile, **changes}])
     with pytest.raises(ValidationError):
         PublicationPolicy(rhythm_profiles=[profile] * 21)
+
+
+def test_reshuffle_changes_order_but_remains_stable_with_saved_seed():
+    ids = [f"item-{n}" for n in range(30)]
+    def ordered(seed):
+        return sorted(ids, key=lambda identity: queue_order_key("random", None, "", identity, seed=seed))
+    assert ordered("first") == ordered("first")
+    assert ordered("first") != ordered("second")

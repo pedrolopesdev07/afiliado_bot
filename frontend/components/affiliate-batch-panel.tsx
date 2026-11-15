@@ -141,7 +141,7 @@ function ReadyOffer({ item }: { item: Item }) {
           Salvar edição
         </button>
       </div>
-      <div className="mt-4"><OfferRouting offerIds={item.offer_id ? [item.offer_id] : []} disabled={message !== savedMessage || action.isPending}/></div>
+      <div className="mt-4"><OfferRouting offerIds={item.offer_id ? [item.offer_id] : []} offerNames={item.offer_id ? {[item.offer_id]: item.snapshot.title} : {}} disabled={message !== savedMessage || action.isPending}/></div>
       <ErrorMessage error={action.error} />
       <ErrorMessage error={destinations.error} />
       {action.data && (
@@ -322,7 +322,12 @@ export function BatchPanel({
             {items.filter(item => item.offer_id).length} ofertas prontas. Nenhuma publicação foi disparada ao processar este
             lote.
           </p>
-          <OfferRouting offerIds={items.flatMap(item => item.offer_id ? [item.offer_id] : [])}/>
+          <OfferRouting
+            offerIds={items.flatMap(item => item.offer_id ? [item.offer_id] : [])}
+            offerNames={Object.fromEntries(
+              items.filter(item => item.offer_id).map(item => [item.offer_id!, item.snapshot.title]),
+            )}
+          />
           {items.map((item) => item.offer_id ? (
             <ReadyOffer key={item.id} item={item} />
           ) : (
@@ -337,4 +342,3 @@ export function BatchPanel({
     </section>
   );
 }
-

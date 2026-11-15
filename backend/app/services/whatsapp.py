@@ -18,7 +18,7 @@ from app.db.base import (
     WhatsAppPublication,
 )
 from app.services.affiliate_lifetime import lifetime, require_valid_link
-from app.services.publication_planning import PublicationPolicy, random_slot
+from app.services.publication_planning import PublicationPolicy, queue_order_key, random_slot
 from app.services.queue_diagnostics import aware
 
 
@@ -52,13 +52,9 @@ async def account_stats(session, account, now=None):
     pending = sum(r.status == "pending" for r in rows)
     events = (await session.scalars(select(WhatsAppEvent).where(WhatsAppEvent.account_id == account.id)
                                    .order_by(WhatsAppEvent.created_at.desc()).limit(10))).all()
-    restricted = account.restricted_until and aware(account.restricted_until) > now
-    load = round(100 * max(day / max(1, account.daily_limit), hour / max(1, account.hourly_limit)))
     return {"attempts_24h": day, "attempts_1h": hour, "sent_7d": sent, "failed_7d": failures,
-            "pending": pending, "load_percent": load, "last_attempt": max(attempts, default=None),
-            "capacity_24h": max(0, account.daily_limit - day - pending),
+            "pending": pending, "last_attempt": max(attempts, default=None),
             "days_registered": max(0, (now - aware(account.created_at)).days),
-            "restricted": bool(restricted), "lifetime_prediction": None,
             "events": [{"kind": e.kind, "detail": e.detail, "at": e.created_at} for e in events]}
 
 
@@ -68,20 +64,6 @@ def eligibility(account, stats, now=None):
         return "Número pausado"
     if account.status != "connected":
         return "Número desconectado"
-    if stats["restricted"]:
-        return "Restrição registrada pelo usuário"
-    hour = now.astimezone(ZoneInfo("America/Sao_Paulo")).hour
-    start, end = account.start_hour, account.end_hour
-    allowed = start == end or (start <= hour < end if start < end else hour >= start or hour < end)
-    if not allowed:
-        return "Fora do horário permitido (Brasília)"
-    if stats["attempts_24h"] >= account.daily_limit:
-        return "Limite das últimas 24 horas"
-    if stats["attempts_1h"] >= account.hourly_limit:
-        return "Limite da última hora"
-    last = stats["last_attempt"]
-    if last and last + timedelta(seconds=account.min_interval_seconds) > now:
-        return "Intervalo entre tentativas"
     return None
 
 
@@ -103,13 +85,15 @@ async def process_queue(session):
     ids = (await session.scalars(select(WhatsAppAccount.id).where(WhatsAppAccount.enabled.is_(True)))).all()
     processed = 0
     for identity in ids:
-        # Account lock serializes worker selection; persisted processing blocks after commit/crash.
+        # Fresh attempts serialize sends; stale unknown attempts stay isolated without retries.
         account = await session.scalar(select(WhatsAppAccount).where(WhatsAppAccount.id == identity)
                                        .with_for_update(skip_locked=True))
         if not account:
             continue
         unknown = await session.scalar(select(WhatsAppPublication.id).where(
-            WhatsAppPublication.account_id == identity, WhatsAppPublication.status == "processing"))
+            WhatsAppPublication.account_id == identity, WhatsAppPublication.status == "processing",
+            or_(WhatsAppPublication.started_at.is_(None),
+                WhatsAppPublication.started_at > datetime.now(UTC) - timedelta(minutes=5))).limit(1))
         if unknown:
             await session.commit()
             continue
@@ -122,12 +106,33 @@ async def process_queue(session):
         if eligibility(account, stats):
             await session.commit()
             continue
-        rows = (await session.scalars(select(WhatsAppPublication).where(
-            WhatsAppPublication.account_id == identity, WhatsAppPublication.status == "pending",
-            WhatsAppPublication.scheduled_for <= datetime.now(UTC))
-            .order_by(WhatsAppPublication.priority.desc(), WhatsAppPublication.scheduled_for, WhatsAppPublication.created_at)
-            .with_for_update(skip_locked=True))).all()
-        for row in rows:
+        settings = await session.scalar(select(AutomationSettings).where(
+            AutomationSettings.user_id == account.user_id))
+        policy = PublicationPolicy.model_validate(settings.publication_policy or {}) if settings else PublicationPolicy()
+        rows = (await session.execute(select(
+            WhatsAppPublication, Offer.price_snapshot, Product.title, Product.category,
+            Product.marketplace,
+        ).join(Offer, Offer.id == WhatsAppPublication.offer_id)
+            .join(Product, Product.id == Offer.product_id)
+            .where(
+                WhatsAppPublication.account_id == identity,
+                WhatsAppPublication.status == "pending",
+                WhatsAppPublication.scheduled_for <= datetime.now(UTC),
+            )
+            .order_by(
+                WhatsAppPublication.priority.desc(),
+                WhatsAppPublication.scheduled_for,
+                WhatsAppPublication.created_at,
+            )
+            .with_for_update(skip_locked=True, of=WhatsAppPublication))).all()
+        rows.sort(key=lambda result: (
+            -result[0].priority,
+            -int(result[4] == policy.preferred_marketplace),
+            queue_order_key(policy.queue_order, result[1], result[2], result[0].id, result[3] or "", policy.queue_random_seed),
+            result[0].scheduled_for,
+            result[0].created_at,
+        ))
+        for row, _, _, _, _ in rows:
             reason, _ = await automation_delay(session, account, row)
             if reason == "expired":
                 row.status, row.error = "cancelled", "Prazo encerrado."
@@ -159,11 +164,50 @@ async def deliver(session, account, row):
     else:
         if result.get("status") == "sent" and result.get("message_id"):
             row.status, row.sent_at, row.message_id = "sent", datetime.now(UTC), result["message_id"]
+        elif result.get("status") == "deferred":
+            row.status, row.started_at = "pending", None
+            row.scheduled_for = datetime.now(UTC) + timedelta(minutes=2)
+            row.error = "Consulta ao grupo indisponível. Nova tentativa em 2 minutos; envio não iniciado."
         elif result.get("status") == "rejected":
             row.status, row.error = "failed", "Envio não iniciado: número ou grupo indisponível."
         else:
             row.error = "Resultado incerto. Confira o grupo antes de resolver a tentativa."
     await session.commit()
+
+
+async def send_join_offer(session, account_id, group_id, event_id):
+    # Serialize joins with normal delivery, and persist deduplication with its claim.
+    account = await session.scalar(select(WhatsAppAccount).where(
+        WhatsAppAccount.id == account_id).with_for_update())
+    if not account or not account.enabled:
+        return {"status": "paused"}
+    if await session.scalar(select(WhatsAppEvent.id).where(
+        WhatsAppEvent.account_id == account_id, WhatsAppEvent.kind == "join_offer",
+        WhatsAppEvent.detail == event_id)):
+        return {"status": "duplicate"}
+    session.add(WhatsAppEvent(account_id=account_id, kind="join_offer", detail=event_id))
+    now = datetime.now(UTC)
+    rows = (await session.scalars(select(WhatsAppPublication).join(
+        WhatsAppDestination, WhatsAppDestination.id == WhatsAppPublication.destination_id
+    ).where(
+        WhatsAppPublication.account_id == account_id,
+        WhatsAppPublication.user_id == account.user_id,
+        WhatsAppPublication.group_id == group_id,
+        WhatsAppPublication.status == "pending",
+        WhatsAppDestination.active.is_(True),
+        or_(WhatsAppPublication.candidate_id.is_(None), WhatsAppDestination.selected.is_(True)),
+        or_(WhatsAppPublication.expires_at.is_(None), WhatsAppPublication.expires_at > now),
+    ).order_by(WhatsAppPublication.priority.desc(), WhatsAppPublication.scheduled_for,
+               WhatsAppPublication.created_at))).all()
+    for row in rows:
+        offer = await session.get(Offer, row.offer_id)
+        product = await session.get(Product, offer.product_id)
+        if lifetime(offer, product.marketplace, now)["affiliate_expired"]:
+            continue
+        result = await send_now(session, row.id, account.user_id)
+        return {"status": result["status"]}
+    await session.commit()
+    return {"status": "empty"}
 
 
 async def send_now(session, identity, user_id):
@@ -190,8 +234,6 @@ async def send_now(session, identity, user_id):
     await sync_connection(session, account)
     if account.status != "connected":
         raise HTTPException(409, "Conecte o n?mero antes de publicar.")
-    if account.restricted_until and aware(account.restricted_until) > datetime.now(UTC):
-        raise HTTPException(409, "O n?mero possui uma restri??o registrada. Aguarde sua libera??o.")
     await deliver(session, account, row)
     return {"saved": True, "status": row.status}
 

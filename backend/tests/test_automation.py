@@ -1,7 +1,7 @@
 from decimal import Decimal
 from types import SimpleNamespace
 
-from app.services.automation import is_accessory, score_product
+from app.services.automation import diverse_search_keywords, is_accessory, score_product
 from app.services.marketplaces import NormalizedProduct
 
 
@@ -62,6 +62,15 @@ def test_main_product_ranks_above_high_commission_accessory():
     assert score_product(phone, search_rule)[0] > score_product(accessory, search_rule)[0]
 
 
+def test_automatic_shopee_search_rotates_multiple_product_types_per_run():
+    first = diverse_search_keywords(1, 100)
+    next_run = diverse_search_keywords(2, 100)
+    assert len(first) == 5
+    assert len({keyword[0] for keyword in first}) == 5
+    assert first[0] != next_run[0]
+    assert len(diverse_search_keywords(1, 2)) == 2
+
+
 def test_main_product_search_filters_accessories_but_allows_accessory_intent():
     case = product(title="Capinha transparente para iPhone 17")
     assert is_accessory(case, "iphone 17") is True
@@ -83,5 +92,4 @@ def test_score_applies_price_sales_rating_category_and_store_filters():
     )
     assert score_product(matching, filtered_rule)[2] is True
     assert score_product(matching, rule(store="outra loja"))[2] is False
-
 

@@ -2,11 +2,12 @@
 
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Filter, Play } from "lucide-react";
+import { Copy, Filter, Play } from "lucide-react";
 import { api } from "@/lib/api";
 import { PurpleSelect } from "@/components/purple-select";
 import { DestinationPicker } from "@/components/destination-picker";
 import { ShopeeCsvImport } from "@/components/shopee-csv-import";
+import { ShopeeLinkImport } from "@/components/shopee-link-import";
 
 type MarketplaceCategory = {
   id: string;
@@ -26,10 +27,14 @@ type MiningResponse = {
   requested_limit: number;
   search_mode: string;
   candidate_ids: string[];
+  warnings?: string[];
+  products?: { id: string; title: string; product_url: string }[];
 };
 type Destination = { id: string; name: string; bot_can_post: boolean };
 
 export default function ShopeeMiner() {
+  const [selectedLinks, setSelectedLinks] = useState<string[]>([]);
+  const [copyMessage, setCopyMessage] = useState("");
   const [deliveryMode, setDeliveryMode] = useState<"review" | "direct">(
     "review",
   );
@@ -113,11 +118,15 @@ export default function ShopeeMiner() {
         }),
       });
     },
-    onSuccess: () => {
+    onSuccess: (result) => {
+      setSelectedLinks((result.products ?? []).map(product => product.id));
+      setCopyMessage("");
       qc.invalidateQueries({ queryKey: ["candidates"] });
       qc.invalidateQueries({ queryKey: ["publication-queue"] });
     },
   });
+  const products = (mine.data?.products ?? []).filter(product => /^https?:\/\//.test(product.product_url));
+  const links = [...new Set(products.filter(product => selectedLinks.includes(product.id)).map(product => product.product_url))].join("\n");
   return (
     <>
       <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
@@ -158,6 +167,13 @@ export default function ShopeeMiner() {
           </button>
         </div>
       </div>
+      <section className="card space-y-3">
+        <h2 className="font-bold">Extensão para copiar links da Shopee</h2>
+        <p className="muted text-sm">Capture até 50 links por página. Copie tudo ou use lotes de 5, confirmando cada colagem dentro da extensão.</p>
+        <a className="btn-secondary" href="/extensions/ofertabot-mercado-livre.zip?v=1.4.1" download>Baixar extensão v1.4.1 para Chrome / Edge</a>
+        <p className="muted text-xs">Extraia o ZIP, abra chrome://extensions ou edge://extensions, ative o modo do desenvolvedor e carregue a pasta extraída. Para atualizar, substitua os arquivos da pasta instalada e clique em Recarregar.</p>
+      </section>
+      <ShopeeLinkImport />
       <ShopeeCsvImport />
       <section className="card mb-6 space-y-4">
         <label>
@@ -440,11 +456,54 @@ export default function ShopeeMiner() {
         )}
       </section>
       {mine.data && (
-        <div className="status-ok mb-6 rounded-xl p-4 text-sm">
-          {mine.data.created_default && "Fonte padrão criada. "}Mineração
-          concluída: {mine.data.rules_run} fonte(s), {mine.data.found}{" "}
-          encontrada(s), {mine.data.accepted} aceita(s) e {mine.data.sent}{" "}
-          enviada(s) ao grupo.
+        <div className="mb-6 space-y-2">
+          {products.length > 0 && <section className="card space-y-4" aria-label="Copiar links dos produtos Shopee">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-bold">Links dos produtos minerados</h2>
+                <p className="muted mt-1 text-sm">Copie os links dos produtos aceitos, um por linha, para usar no gerador de afiliados da Shopee.</p>
+              </div>
+              <button type="button" className="btn-secondary" disabled={!links || mine.isPending}
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(links);
+                    setCopyMessage("Links copiados na ordem da mineração.");
+                  } catch {
+                    setCopyMessage("Não foi possível copiar automaticamente. Selecione e copie os links no campo abaixo.");
+                  }
+                }}><Copy size={16} />Copiar links ({links ? links.split("\n").length : 0})</button>
+            </div>
+            <button type="button" className="btn-secondary" disabled={mine.isPending}
+              onClick={() => { setSelectedLinks(products.every(product => selectedLinks.includes(product.id)) ? [] : products.map(product => product.id)); setCopyMessage(""); }}>
+              {products.every(product => selectedLinks.includes(product.id)) ? "Desmarcar todos" : "Selecionar todos"}
+            </button>
+            <div className="max-h-64 space-y-2 overflow-y-auto">
+              {products.map(product => <label key={product.id} className="flex items-start gap-3 rounded-xl border border-[var(--line)] p-3 text-sm">
+                <input type="checkbox" className="mt-1 h-4 w-4" disabled={mine.isPending} checked={selectedLinks.includes(product.id)}
+                  onChange={event => { setSelectedLinks(ids => event.target.checked ? [...ids, product.id] : ids.filter(id => id !== product.id)); setCopyMessage(""); }} />
+                <span className="min-w-0 break-words">{product.title}</span>
+              </label>)}
+            </div>
+            <label className="block"><span className="label">Links selecionados</span>
+              <textarea readOnly rows={4} value={links} onFocus={event => event.currentTarget.select()} />
+            </label>
+            {copyMessage && <p role="status" className="muted text-sm">{copyMessage}</p>}
+          </section>}
+          <div className="status-ok rounded-xl p-4 text-sm">
+            {mine.data.created_default && "Fonte padrão criada. "}Mineração
+            concluída: {mine.data.rules_run} fonte(s), {mine.data.found}{" "}
+            encontrada(s), {mine.data.accepted} aceita(s) e {mine.data.sent}{" "}
+            enviada(s) ao grupo.
+          </div>
+          {mine.data.warnings?.map((warning) => (
+            <p
+              key={warning}
+              role="status"
+              className="status-warn rounded-xl p-4 text-sm"
+            >
+              {warning}
+            </p>
+          ))}
         </div>
       )}
       {mine.error && (

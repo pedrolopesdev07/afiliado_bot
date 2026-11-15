@@ -22,6 +22,11 @@ import {
   brasiliaInput,
   weekDays,
 } from "@/components/publication-controls";
+import {
+  queueOrderOptions,
+  sortQueueItems,
+  type QueueOrder,
+} from "@/lib/publication-order";
 
 type Candidate = {
   affiliate_generated_at: string | null;
@@ -46,6 +51,10 @@ type Queue = AffiliateLifetime & {
   id: string;
   title: string;
   marketplace: string;
+  category?: string | null;
+  current_price?: string | number | null;
+  created_at?: string | null;
+  available_at?: string | null;
   destination: string;
   message_text: string;
   status: string;
@@ -93,6 +102,12 @@ const delayLabels: Record<string, string> = {
   hourly: "Limite por hora", daily: "Limite diário", duplicate: "Produto repetido",
   expired: "Prazo encerrado", destination: "Bot ou grupo indisponível", retry: "Aguardando nova tentativa",
 };
+const delayFixes: Record<string, { label: string; tab: "settings" | "queue" }> = {
+  paused: { label: "Revisar ritmo e ativação", tab: "settings" }, scheduled: { label: "Revisar agendamento", tab: "queue" }, retry: { label: "Ver nova tentativa", tab: "queue" },
+  rhythm: { label: "Revisar ritmo", tab: "settings" }, hours: { label: "Revisar horário permitido", tab: "settings" }, weekday: { label: "Revisar dias permitidos", tab: "settings" },
+  hourly: { label: "Revisar limite por hora", tab: "settings" }, daily: { label: "Revisar limite diário", tab: "settings" }, duplicate: { label: "Revisar bloqueio de repetição", tab: "settings" },
+  destination: { label: "Escolher bot ou grupo", tab: "queue" }, expired: { label: "Revisar validade da publicação", tab: "queue" }, affiliate_expired: { label: "Atualizar link afiliado", tab: "queue" },
+};
 const validReview = (item: Pick<Candidate, "title" | "current_price" | "affiliate_url" | "message_text">) =>
   item.title.trim().length >= 5 && Number(item.current_price) > 0 &&
   /^https?:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(item.affiliate_url ?? "") &&
@@ -107,6 +122,8 @@ const minute = (value: string) => {
 function ReviewCard({
   item,
   destinations,
+  availableDestinations,
+  onDestinationsChange,
   selected,
   onSelect,
   refresh,
@@ -115,6 +132,8 @@ function ReviewCard({
   onDirty: (id: string, dirty: boolean) => void;
   item: Candidate;
   destinations: string[];
+  availableDestinations: GroupChoice[];
+  onDestinationsChange: (ids: string[]) => void;
   selected: boolean;
   onSelect: () => void;
   refresh: () => void;
@@ -274,6 +293,13 @@ function ReviewCard({
             />
           </div>
         </details>
+        <details className="rounded-xl border border-[var(--line)] p-3">
+          <summary className="cursor-pointer font-semibold text-sm">Destino somente desta oferta</summary>
+          <div className="mt-3">
+            <DestinationPicker destinations={availableDestinations} selected={destinations} onChange={onDestinationsChange} />
+          </div>
+          <p className="muted mt-2 text-xs">Esta escolha vale apenas para esta oferta, inclusive na aprovação em lote.</p>
+        </details>
         <div className="flex flex-wrap gap-2">
           <button
             className="btn-secondary"
@@ -338,11 +364,15 @@ function QueueCard({
   refresh,
   bots,
   groups,
+  openTab,
+  openStatus,
 }: {
   item: Queue;
   refresh: () => void;
   bots: BotChoice[];
   groups: GroupChoice[];
+  openTab: (tab: "settings" | "queue") => void;
+  openStatus: (status: string) => void;
 }) {
   const [message, setMessage] = useState(item.message_text);
 
@@ -393,7 +423,7 @@ function QueueCard({
         </span>
       </div>
       <AffiliateLinkControl key={`${item.offer_id}:${item.affiliate_generated_at}:${item.affiliate_url}`} item={item} refresh={refresh}/>
-      {item.delay_reason && <p className="rounded-lg border border-[var(--line)] p-2 text-sm">{delayLabels[item.delay_reason] ?? item.delay_reason}{item.eligible_at && ` · A partir de ${new Date(item.eligible_at).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" })}`}</p>}
+      {item.delay_reason && (() => { const reason = item.delay_reason; const fix = delayFixes[reason]; return <div className="rounded-lg border border-[var(--line)] p-3 text-sm"><p>{delayLabels[reason] ?? reason}{item.eligible_at && ` · Elegível a partir de ${new Date(item.eligible_at).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" })}`}</p>{fix && <button type="button" className="btn-secondary mt-2" onClick={() => { openTab(fix.tab); if (fix.tab === "queue") openStatus(reason === "scheduled" ? "scheduled" : ""); window.setTimeout(() => document.getElementById("automation-content")?.scrollIntoView({behavior: "smooth", block: "start"}), 0); }}>{fix.label}</button>}</div>; })()}
       {item.status === "processing" && item.delay_reason === "delivery_unknown" && (
         <div className="flex flex-wrap gap-2">
           <button className="btn-secondary" disabled={action.isPending} onClick={() => action.mutate("confirm_sent")}>
@@ -970,9 +1000,12 @@ export default function AutomationCenter() {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("");
   const [queueBotFilter, setQueueBotFilter] = useState("");
+  const [queueGroupFilter, setQueueGroupFilter] = useState("");
+  const [queueOrder, setQueueOrder] = useState<QueueOrder>("fifo");
   const [selectedQueue, setSelectedQueue] = useState<string[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [destinations, setDestinations] = useState<string[]>([]);
+  const [offerDestinations, setOfferDestinations] = useState<Record<string, string[]>>({});
   const [botId, setBotId] = useState("");
   const [routingTouched, setRoutingTouched] = useState(false);
   const [bulkPlan, setBulkPlan] = useState<PlanDraft>(emptyPlan);
@@ -989,6 +1022,21 @@ export default function AutomationCenter() {
   const settings = useQuery({
     queryKey: ["publication-settings"],
     queryFn: () => api<Settings>("/automation/publication-settings"),
+  });
+  useEffect(() => {
+    if (settings.data) setQueueOrder(settings.data.policy.queue_order ?? "fifo");
+  }, [settings.data?.policy.queue_order]);
+  const saveQueueOrder = useMutation({
+    mutationFn: ({ order, reshuffle = false }: { order: QueueOrder; reshuffle?: boolean }) =>
+      api<Settings>("/automation/publication-settings/order", {
+        method: "PATCH",
+        body: JSON.stringify({ queue_order: order, reshuffle }),
+      }),
+    onSuccess: (data) => qc.setQueryData(["publication-settings"], data),
+    onError: () => {
+      const saved = qc.getQueryData<Settings>(["publication-settings"]);
+      if (saved) setQueueOrder(saved.policy.queue_order ?? "fifo");
+    },
   });
   const toggleAutomation = useMutation({
     mutationFn: (enabled: boolean) => api<Settings>("/automation/publication-settings/state", {
@@ -1030,6 +1078,14 @@ export default function AutomationCenter() {
     mutationFn: () => api<{ cleared: number }>("/automation/publication-queue/clear-expired", { method: "POST" }),
     onSuccess: refresh,
   });
+  const clearUncertain = useMutation({
+    mutationFn: () => api<{ cleared: number }>("/automation/publication-queue/clear-uncertain", { method: "POST" }),
+    onSuccess: () => { setSelectedQueue([]); refresh(); },
+  });
+  const clearFailed = useMutation({
+    mutationFn: () => api<{ cleared: number }>("/automation/publication-queue/clear-failed", { method: "POST" }),
+    onSuccess: () => { setSelectedQueue([]); refresh(); },
+  });
   const clearPending = useMutation({
     mutationFn: (items: Queue[] | null) => api<{ cleared: number }>("/automation/publication-queue/clear-pending", {
       method: "POST",
@@ -1043,30 +1099,61 @@ export default function AutomationCenter() {
     candidates.data?.some((item) => item.id === id && validReview(item)) && !dirtyReviews.current.has(id),
   );
   const bulk = useMutation({
-    mutationFn: () =>
-      api<{ approved: number; sent: number }>("/candidates/approve-bulk", {
-        method: "POST",
-        body: JSON.stringify({
-          candidate_ids: selectedIds,
-          destination_ids: destinations,
-          send_now: false,
-          plan: planPayload(bulkPlan),
-        }),
-      }),
+    mutationFn: async () => {
+      const batches = new Map<string, { ids: string[]; destinations: string[] }>();
+      for (const id of selectedIds) {
+        const targets = offerDestinations[id] ?? destinations;
+        if (!targets.length) throw new Error("Escolha o destino de cada oferta selecionada.");
+        const key = [...targets].sort().join(",");
+        const batch = batches.get(key) ?? { ids: [], destinations: targets };
+        batch.ids.push(id);
+        batches.set(key, batch);
+      }
+      const result = { approved: 0, sent: 0 };
+      for (const batch of batches.values()) {
+        const response = await api<{ approved: number; sent: number }>("/candidates/approve-bulk", {
+          method: "POST",
+          body: JSON.stringify({ candidate_ids: batch.ids, destination_ids: batch.destinations,
+            send_now: false, plan: planPayload(bulkPlan) }),
+        });
+        result.approved += response.approved;
+        result.sent += response.sent;
+      }
+      return result;
+    },
     onSuccess: () => {
       setSelected([]);
       refresh();
     },
+    onError: refresh,
   });
   const matches = (item: { marketplace: string; title: string }) =>
     (!marketplace || item.marketplace === marketplace) &&
     item.title.toLocaleLowerCase().includes(search.toLocaleLowerCase());
   const reviews = candidates.data?.filter(matches) ?? [];
+  const orderedQueue = sortQueueItems(
+    queue.data ?? [],
+    queueOrder,
+    settings.data?.policy.preferred_marketplace ?? "none",
+    settings.data?.policy.queue_random_seed ?? "",
+  );
+  const queueGroups = new Map<string, { id: string; bot_id: string; name: string }>();
+  for (const group of groups.data ?? []) queueGroups.set(group.id, group);
+  // Preserve filters for groups represented only in the publication history.
+  for (const item of queue.data ?? []) {
+    if (!queueGroups.has(item.destination_id)) queueGroups.set(item.destination_id, {
+      id: item.destination_id, bot_id: item.bot_id, name: item.destination,
+    });
+  }
+  const queueGroupOptions = [...queueGroups.values()]
+    .filter(group => !queueBotFilter || group.bot_id === queueBotFilter)
+    .sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
   const publications =
-    queue.data?.filter(
+    orderedQueue.filter(
       (item) =>
         matches(item) &&
         (!queueBotFilter || item.bot_id === queueBotFilter) &&
+        (!queueGroupFilter || item.destination_id === queueGroupFilter) &&
         (!status ||
           (status === "scheduled"
             ? item.status === "pending" &&
@@ -1078,6 +1165,7 @@ export default function AutomationCenter() {
             : item.status === status)),
     ) ?? [];
   const pendingVisible = publications.filter(item => item.status === "pending");
+  const rulesPendingVisible = pendingVisible.filter(item => item.delay_reason !== "ready" && item.delay_reason !== "scheduled");
   const selectedPending = pendingVisible.filter(item => selectedQueue.includes(queueKey(item)));
   const pendingCount = queue.data?.filter(item => item.status === "pending").length ?? 0;
   const error =
@@ -1086,8 +1174,9 @@ export default function AutomationCenter() {
     settings.error ||
     bots.error ||
     groups.error ||
+    saveQueueOrder.error ||
     bulk.error ||
-    clear.error || clearExpired.error || clearPending.error;
+    clear.error || clearExpired.error || clearPending.error || clearFailed.error || clearUncertain.error;
   return (
     <div className="space-y-6">
       <header>
@@ -1112,7 +1201,7 @@ export default function AutomationCenter() {
 
         <div className="flex flex-wrap justify-between gap-3"><h2 className="font-bold">Status atual</h2><span className={`rounded-full px-3 py-1 text-sm font-semibold ${settings.data?.enabled ? "status-ok bg-green-500/10" : "status-warn bg-amber-500/10"}`}>{settings.data ? settings.data.enabled ? "Automação ativa" : "Automação pausada — próximos envios automáticos suspensos" : "Carregando estado…"}</span></div>
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-          {[ ["Revisar", candidates.data?.length ?? 0], ["Programadas", queue.data?.filter(q => q.status === "pending" && q.scheduled_for && new Date(q.scheduled_for) > new Date()).length ?? 0], ["Prontas", queue.data?.filter(q => q.delay_reason === "ready").length ?? 0], ["Aguardando regras", queue.data?.filter(q => q.status === "pending" && q.delay_reason !== "ready" && q.delay_reason !== "scheduled").length ?? 0], ["Ofertas expiradas", new Set(queue.data?.filter(q => q.affiliate_expired && ["pending", "failed"].includes(q.status)).map(q => q.offer_id)).size], ["Com falha", queue.data?.filter(q => q.status === "failed").length ?? 0], ["Em andamento", queue.data?.filter(q => q.status === "processing").length ?? 0], ["Enviados", queue.data?.filter(q => q.status === "completed").length ?? 0] ].map(([label, count]) => <button type="button" key={label} onClick={() => {setTab(label === "Revisar" ? "review" : "queue"); setStatus(({"Em andamento": "processing", Enviados: "completed", Programadas: "scheduled", Prontas: "ready", "Aguardando regras": "rules", "Com falha": "failed", "Ofertas expiradas": "affiliate_expired"} as Record<string, string>)[String(label)] || ""); setMarketplace(""); setSearch(""); setQueueBotFilter(""); window.setTimeout(() => document.getElementById("automation-content")?.scrollIntoView({behavior: "smooth", block: "start"}), 0);}} className="automation-status rounded-xl border p-3 text-left cursor-pointer hover:brightness-95 focus-visible:ring-2" style={{ "--status-color": statusColors[String(label)] } as React.CSSProperties}><p className="text-sm font-semibold">{label}</p><p className="text-2xl font-bold">{count}</p></button>)}
+          {[ ["Revisar", candidates.data?.length ?? 0], ["Programadas", queue.data?.filter(q => q.status === "pending" && q.scheduled_for && new Date(q.scheduled_for) > new Date()).length ?? 0], ["Prontas", queue.data?.filter(q => q.delay_reason === "ready").length ?? 0], ["Aguardando regras", queue.data?.filter(q => q.status === "pending" && q.delay_reason !== "ready" && q.delay_reason !== "scheduled").length ?? 0], ["Ofertas expiradas", new Set(queue.data?.filter(q => q.affiliate_expired && ["pending", "failed"].includes(q.status)).map(q => q.offer_id)).size], ["Com falha", queue.data?.filter(q => q.status === "failed").length ?? 0], ["Em andamento", queue.data?.filter(q => q.status === "processing").length ?? 0], ["Enviados", queue.data?.filter(q => q.status === "completed").length ?? 0] ].map(([label, count]) => <button type="button" key={label} onClick={() => {setTab(label === "Revisar" ? "review" : "queue"); setStatus(({"Em andamento": "processing", Enviados: "completed", Programadas: "scheduled", Prontas: "ready", "Aguardando regras": "rules", "Com falha": "failed", "Ofertas expiradas": "affiliate_expired"} as Record<string, string>)[String(label)] || ""); setMarketplace(""); setSearch(""); setQueueBotFilter(""); setQueueGroupFilter(""); setSelectedQueue([]); window.setTimeout(() => document.getElementById("automation-content")?.scrollIntoView({behavior: "smooth", block: "start"}), 0);}} className="automation-status rounded-xl border p-3 text-left cursor-pointer hover:brightness-95 focus-visible:ring-2" style={{ "--status-color": statusColors[String(label)] } as React.CSSProperties}><p className="text-sm font-semibold">{label}</p><p className="text-2xl font-bold">{count}</p></button>)}
         </div>
         <p className="muted text-xs">Revisão: {candidates.data?.filter(q => q.marketplace === "mercado_livre").length ?? 0} Mercado Livre · {candidates.data?.filter(q => q.marketplace === "shopee").length ?? 0} Shopee. Publicação conta envios por grupo. Atualização a cada 10 segundos.</p>
       </section>
@@ -1143,7 +1232,70 @@ export default function AutomationCenter() {
         </p>
       )}
       {tab !== "settings" && (
-        <div className="card grid gap-4 sm:grid-cols-2">
+        <section className="card space-y-5" aria-label="Filtros das ofertas">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-bold">{tab === "queue" ? "Filtrar filas de publicação" : "Filtrar ofertas para revisão"}</h2>
+              <p className="muted mt-1 text-sm">{tab === "queue" ? "Escolha o grupo para acompanhar as ofertas destinadas a ele." : "Encontre as ofertas que você quer revisar."}</p>
+            </div>
+            <button type="button" className="btn-secondary" disabled={dirtyCount > 0} onClick={() => {
+              setMarketplace(""); setSearch(""); setStatus(""); setQueueBotFilter(""); setQueueGroupFilter(""); setSelectedQueue([]);
+            }}>Limpar filtros</button>
+          </div>
+          <div className="grid items-end gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {tab === "queue" && (<>
+          <label className="block sm:col-span-2">
+            <span className="label">Fila do grupo de destino</span>
+            <select
+              value={queueGroupFilter}
+              onChange={(event) => {
+                setQueueGroupFilter(event.target.value);
+                setStatus("pending");
+                setSelectedQueue([]);
+              }}
+            >
+              <option value="">Todos os grupos</option>
+              {queueGroupOptions.map(group => {
+                const publisher = bots.data?.find(bot => bot.id === group.bot_id)?.name
+                  ?? queue.data?.find(item => item.destination_id === group.id)?.bot_name;
+                const pending = queue.data?.filter(item => item.destination_id === group.id && item.status === "pending").length ?? 0;
+                return <option key={group.id} value={group.id}>
+                  {group.name}{publisher ? ` · ${publisher}` : ""} · {pending} aguardando
+                </option>;
+              })}
+            </select>
+          </label>
+          <label className="block">
+            <span className="label">Filtrar por bot ou número</span>
+            <select
+              value={queueBotFilter}
+              onChange={(e) => {
+                setQueueBotFilter(e.target.value);
+                setQueueGroupFilter("");
+                setSelectedQueue([]);
+              }}
+            >
+              <option value="">Todos os bots e números</option>
+              {bots.data?.map((bot) => (
+                <option key={bot.id} value={bot.id}>
+                  {bot.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block">
+            <span className="label">Status</span>
+            <select value={status} onChange={(e) => setStatus(e.target.value)}>
+              <option value="">Todos</option>
+              <option value="scheduled">Agendadas para o futuro</option><option value="affiliate_expired">Ofertas expiradas</option><option value="ready">Prontas</option><option value="rules">Aguardando regras</option>
+              {Object.entries(statusName).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+            </>)}
           <label>
             <span className="label">Marketplace</span>
             <select
@@ -1166,7 +1318,58 @@ export default function AutomationCenter() {
               placeholder="Nome do produto"
             />
           </label>
-        </div>
+          </div>
+          {tab === "queue" && <div className="border-t border-[var(--line)] pt-4">
+          <p role="status" className="muted text-sm">
+            {queueGroupFilter ? `Fila de ${queueGroups.get(queueGroupFilter)?.name ?? "grupo selecionado"}` : "Filas de todos os grupos"}
+            {` · ${publications.length} publicação(ões) neste filtro · ${pendingVisible.length} aguardando envio`}
+          </p>
+            <p className="muted mt-1 text-xs">Ao escolher um grupo, a lista mostra primeiro as ofertas aguardando envio. Use Status para consultar os outros estados.</p>
+          </div>}
+          {tab === "queue" && <details className="border-t border-[var(--line)] pt-4">
+            <summary className="cursor-pointer text-sm font-semibold">Ordem de postagem · {queueOrderOptions.find(option => option.value === queueOrder)?.label}</summary>
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <label className="block">
+            <span className="label">Ordem de postagem</span>
+            <select
+              value={queueOrder}
+              disabled={!settings.data || saveQueueOrder.isPending}
+              onChange={(event) => {
+                const order = event.target.value as QueueOrder;
+                setQueueOrder(order);
+                saveQueueOrder.mutate({ order });
+              }}
+            >
+              {queueOrderOptions.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div>
+            <button
+              type="button"
+              className="btn-secondary mb-2"
+              disabled={!settings.data || saveQueueOrder.isPending}
+              onClick={() => saveQueueOrder.mutate({ order: "random", reshuffle: true })}
+            >
+              {saveQueueOrder.isPending ? "Salvando…" : "Embaralhar fila"}
+            </button>
+          <p className="muted text-sm">
+            Cada clique gera e salva uma nova ordem aleatória para a fila. A configuração vale para todos os grupos.
+          </p>
+          <p className="muted text-sm">
+            A lista é reordenada na hora e a escolha fica salva. Prioridades
+            manuais e horários agendados continuam sendo respeitados.
+            {(queueOrder === "masculine" || queueOrder === "feminine") &&
+              " O gênero é identificado por palavras no título ou categoria e pode não ser detectado em todos os produtos."}
+            {saveQueueOrder.isPending && " Salvando preferência…"}
+          </p>
+          </div>
+            </div>
+          </details>}
+        </section>
       )}
       <div id="automation-content" className="scroll-mt-4" />
       {tab === "review" && (
@@ -1224,7 +1427,7 @@ export default function AutomationCenter() {
                   dirtyCount > 0 ||
                   !selectedIds.length ||
                   selectedIds.length > 50 ||
-                  !destinations.length ||
+                  selectedIds.some(id => !(offerDestinations[id] ?? destinations).length) ||
                   bulk.isPending
                 }
                 onClick={() => bulk.mutate()}
@@ -1253,7 +1456,9 @@ export default function AutomationCenter() {
               key={item.id}
               onDirty={onDirty}
               item={item}
-              destinations={destinations}
+              destinations={offerDestinations[item.id] ?? destinations}
+              availableDestinations={groups.data ?? []}
+              onDestinationsChange={ids => setOfferDestinations(current => ({ ...current, [item.id]: ids }))}
               selected={selectedIds.includes(item.id)}
               onSelect={() =>
                 setSelected((ids) =>
@@ -1277,36 +1482,10 @@ export default function AutomationCenter() {
       )}
       {tab === "queue" && (
         <>
-          <label className="block max-w-xs">
-            <span className="label">Filtrar por bot ou número</span>
-            <select
-              value={queueBotFilter}
-              onChange={(e) => setQueueBotFilter(e.target.value)}
-            >
-              <option value="">Todos os bots e números</option>
-              {bots.data?.map((bot) => (
-                <option key={bot.id} value={bot.id}>
-                  {bot.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="block max-w-xs">
-            <span className="label">Status</span>
-            <select value={status} onChange={(e) => setStatus(e.target.value)}>
-              <option value="">Todos</option>
-              <option value="scheduled">Agendadas para o futuro</option><option value="affiliate_expired">Ofertas expiradas</option><option value="ready">Prontas</option><option value="rules">Aguardando regras</option>
-              {Object.entries(statusName).map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
           <div className="card space-y-3">
             <div className="flex flex-wrap items-center gap-3">
-              <button type="button" className="btn-secondary" disabled={clearPending.isPending || !pendingVisible.length}
-                onClick={() => setSelectedQueue(pendingVisible.map(queueKey))}>Selecionar aguardando neste filtro</button>
+              <button type="button" className="btn-secondary" disabled={clearPending.isPending || !(status === "rules" ? rulesPendingVisible : pendingVisible).length}
+                onClick={() => setSelectedQueue((status === "rules" ? rulesPendingVisible : pendingVisible).map(queueKey))}>Selecionar {status === "rules" ? "aguardando regras" : "aguardando envio"} neste filtro</button>
               <button type="button" className="btn-secondary" disabled={clearPending.isPending || !selectedQueue.length}
                 onClick={() => setSelectedQueue([])}>Desmarcar</button>
               <button type="button" className="btn-danger" disabled={clearPending.isPending || !selectedPending.length}
@@ -1316,9 +1495,26 @@ export default function AutomationCenter() {
               <button type="button" className="btn-danger inline-flex items-center gap-2" disabled={clearPending.isPending || queue.isFetching || !pendingCount}
                 onClick={() => {
                   if (window.confirm("Cancelar TODAS as publicações aguardando, incluindo agendadas e ocultas pelos filtros, no Telegram e WhatsApp?")) clearPending.mutate(null);
-                }}><Trash2 size={16} />{clearPending.isPending ? "Limpando..." : "Limpar toda a fila"}</button>
+                }}><Trash2 size={16} />{clearPending.isPending ? "Limpando..." : "Cancelar envio de toda a fila"}</button>
             </div>
-            <p className="muted text-sm">A limpeza cancela ofertas aguardando, incluindo agendadas. Limpar toda a fila também inclui ofertas ocultas pelos filtros. Envios em andamento e histórico são preservados.</p>
+            <p className="muted text-sm">Cancelar envio remove ofertas aguardando, incluindo agendadas. Limpar toda a fila também inclui ofertas ocultas pelos filtros. Envios em andamento e histórico são preservados.</p>
+            <div className="flex flex-wrap items-center gap-3">
+              <button type="button" className="btn-danger inline-flex items-center gap-2"
+                disabled={clearFailed.isPending || queue.isFetching || !queue.data?.some(item => item.status === "failed")}
+                onClick={() => {
+                  if (window.confirm("Limpar todas as ofertas com falha do Telegram e WhatsApp, incluindo as ocultas pelos filtros? Elas serão marcadas como canceladas.")) clearFailed.mutate();
+                }}><Trash2 size={16} />{clearFailed.isPending ? "Limpando..." : "Limpar ofertas com falha"}</button>
+              <p className="muted text-sm">Limpa todas as falhas, incluindo as ocultas pelos filtros. Os itens ficam no histórico de canceladas.</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <button type="button" className="btn-danger" disabled={clearUncertain.isPending || queue.isFetching}
+                onClick={() => {
+                  if (window.confirm('Remover da fila todas as tentativas com “Confira o grupo” iniciadas há mais de cinco minutos, incluindo as ocultas pelos filtros? O resultado permanece incerto. Isso não apaga mensagens já recebidas no grupo.')) clearUncertain.mutate();
+                }}><Trash2 size={16} />{clearUncertain.isPending ? "Removendo..." : "Remover publicações sem confirmação"}</button>
+              <span className="text-sm text-muted">Após cinco minutos, tentativas sem confirmação ficam isoladas e as próximas ofertas seguem sem reenviar a tentativa incerta.</span>
+            </div>
+            {clearUncertain.isSuccess && <p role="status" className="status-ok">{clearUncertain.data.cleared} publicação(ões) sem confirmação removida(s) da fila.</p>}
+            {clearFailed.isSuccess && <p role="status" className="status-ok">{clearFailed.data.cleared} publicação(ões) com falha limpa(s).</p>}
             {clearPending.isSuccess && <p role="status" className="status-ok">{clearPending.data.cleared} publicação(ões) cancelada(s).</p>}
           </div>
           {status === "affiliate_expired" && <div className="space-y-2">
@@ -1350,6 +1546,8 @@ export default function AutomationCenter() {
               groups={groups.data ?? []}
               item={item}
               refresh={refresh}
+              openTab={setTab}
+              openStatus={setStatus}
             />}
             </div>
           ))}

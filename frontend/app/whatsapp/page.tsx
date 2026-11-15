@@ -8,7 +8,7 @@ import {api} from "@/lib/api";
 
 type Destination = {selected: boolean; id: string; group_id: string; account_id: string; name: string};
 type Offer = {id: string; generated_text: string; edited_text: string | null; product: {title: string}};
-type Plan = {group_id: string; destination?: string; account?: string; blocked: string | null; delay_reason?: string | null; capacity_24h?: number};
+type Plan = {group_id: string; destination?: string; account?: string; blocked: string | null; delay_reason?: string | null};
 
 export default function WhatsAppPage() {
   const qc = useQueryClient();
@@ -43,7 +43,7 @@ export default function WhatsAppPage() {
       <fieldset><legend className="label">Grupos</legend><div className="grid gap-2 sm:grid-cols-2">{uniqueGroups.map(d => <label key={d.group_id} className="flex gap-2 items-center text-sm"><input className="!w-auto" type="checkbox" checked={groups.includes(d.group_id)} onChange={e => {setGroups(e.target.checked ? [...groups, d.group_id] : groups.filter(g => g !== d.group_id)); invalidatePlan();}}/>{d.name}</label>)}</div>{!uniqueGroups.length && <p className="muted text-sm">Conecte um número e sincronize seus grupos.</p>}</fieldset>
       <label><span className="label">Agendar para (Brasília, opcional)</span><input type="datetime-local" value={schedule} onChange={e => {setSchedule(e.target.value); invalidatePlan();}}/></label>
       <button className="btn-secondary" disabled={!offerId || !groups.length || text.trim().length < 20 || preview.isPending} onClick={() => {const key = crypto.randomUUID(); setRequestKey(key); preview.mutate(key);}}>Conferir distribuição</button>
-      {preview.data && <div className="space-y-3 border-t border-[var(--line)] pt-4">{preview.data.plan.map(p => <p key={p.group_id} className="text-sm">{p.destination || "Grupo"} → {p.blocked || `${p.account} · ${p.delay_reason || "respeitará a fila"} · capacidade restante estimada: ${p.capacity_24h}`}</p>)}<label className="flex gap-2 items-center text-sm"><input type="checkbox" className="!w-auto" checked={confirmed} onChange={e => setConfirmed(e.target.checked)}/>Revisei a mensagem e os grupos que receberão a oferta.</label><button className="btn" disabled={!confirmed || enqueue.isPending || preview.data.plan.some(p => !!p.blocked)} onClick={() => enqueue.mutate()}>Confirmar e adicionar à fila</button></div>}
+      {preview.data && <div className="space-y-3 border-t border-[var(--line)] pt-4">{preview.data.plan.map(p => <p key={p.group_id} className="text-sm">{p.destination || "Grupo"} → {p.blocked || `${p.account} · ${p.delay_reason || "respeitará a fila"}`}</p>)}<label className="flex gap-2 items-center text-sm"><input type="checkbox" className="!w-auto" checked={confirmed} onChange={e => setConfirmed(e.target.checked)}/>Revisei a mensagem e os grupos que receberão a oferta.</label><button className="btn" disabled={!confirmed || enqueue.isPending || preview.data.plan.some(p => !!p.blocked)} onClick={() => enqueue.mutate()}>Confirmar e adicionar à fila</button></div>}
       {enqueue.isSuccess && <p className="status-ok">Publicações adicionadas à fila.</p>}
     </section>
     <Link className="btn-secondary" href="/logs?source=whatsapp">Ver fila e histórico de ofertas nos Logs</Link>

@@ -21,6 +21,7 @@ from app.db.base import (
 from app.db.session import get_session
 from app.services.affiliate_batches import validate_link
 from app.services.automation import process_publication_queue
+from app.services.commissions import apply_offer_commission
 from app.services.copy import CopyGenerator
 from app.services.product_import import ProductImporter, ProductImportError
 
@@ -238,6 +239,7 @@ async def import_item(
                 status=OfferStatus.ready,
             )
             session.add(offer)
+            await apply_offer_commission(session, offer, product)
             await session.flush()
             item.offer_id, item.error = offer.id, None
         await session.commit()

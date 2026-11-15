@@ -1,3 +1,4 @@
+import { collectShopeeProducts } from "./shopee-collector.js";
 import { collectProducts } from "./collector.js";
 import { collectAliExpressProducts } from "./aliexpress-collector.js";
 import { productsCsv } from "./csv.js";
@@ -8,8 +9,27 @@ let selected = new Set();
 let busy = false;
 let savedDrafts = {};
 let activeMarket = "mercado-livre";
+let ignoreCopied = true;
+let copiedByPage = {};
+const pageKey = () => JSON.stringify([activeMarket, draft.source_url]);
+function copiedOnPage() {
+  return new Set([...(copiedByPage[pageKey()] || []), ...(draft.confirmedUrls || [])]);
+}
+function rememberCopied(urls) {
+  if (draft.source_url) copiedByPage[pageKey()] = [...new Set([...copiedOnPage(), ...urls])];
+}
+function filterCopied() {
+  if (!ignoreCopied) return;
+  const copied = copiedOnPage();
+  const chosen = new Set(rows().map(item => item.product_url));
+  draft.items = draft.items.filter(item => !copied.has(item.product_url));
+  selected = new Set(draft.items.flatMap((item, index) => chosen.has(item.product_url) ? [index] : []));
+  if (!selected.size && chosen.size) selected = new Set(draft.items.slice(0, limit()).map((_, index) => index));
+}
 const isAli = () => activeMarket === "aliexpress";
-const limit = () => isAli() ? 150 : 30;
+const isShopee = () => activeMarket === "shopee";
+const pendingCopy = () => isShopee() && draft.pendingCopy?.length > 0;
+const limit = () => isAli() ? 150 : isShopee() ? 50 : 30;
 const market = () => activeMarket;
 function message(text, error = false) {
   el("message").textContent = text;
@@ -19,6 +39,8 @@ async function persist() {
   savedDrafts[market()] = { draft, selected: [...selected], name: el("name").value };
   await chrome.storage.local.set({
     savedDrafts,
+    ignoreCopied,
+    copiedByPage,
     draft,
     selected: [...selected],
     activeMarket,
@@ -26,12 +48,16 @@ async function persist() {
   });
 }
 function render() {
+  el("ignore-copied").checked = ignoreCopied;
+  el("ignore-copied").disabled = busy || pendingCopy();
   el("products").replaceChildren();
   draft.items.forEach((item, index) => {
     const label = document.createElement("label");
     label.className = "product";
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
+    checkbox.disabled = busy || pendingCopy();
+    if (draft.pendingCopy?.includes(item.product_url)) label.classList.add("copy-pending");
     checkbox.checked = selected.has(index);
     checkbox.addEventListener("change", async () => {
       if (checkbox.checked && selected.size >= limit()) {
@@ -65,8 +91,16 @@ function render() {
   });
   el("count").textContent =
     `${selected.size}/${limit()} selecionados · ${draft.items.length} capturados`;
-  el("copy").disabled = busy || !selected.size;
-  el("capture").disabled = busy;
+  el("copy").disabled = busy || pendingCopy() || !(isShopee() ? draft.items.length : selected.size);
+  el("copy").textContent = isShopee() ? "Copiar tudo" : "Copiar links";
+  el("copy-five").hidden = !isShopee();
+  el("copy-five").disabled = busy || (!pendingCopy() && !selected.size);
+  el("copy-five").textContent = pendingCopy() ? "Confirmar colagem" : "Copiar 5 links";
+  el("cancel-copy").hidden = !pendingCopy();
+  el("cancel-copy").disabled = busy;
+  el("capture").disabled = busy || pendingCopy();
+  el("select").disabled = busy || pendingCopy();
+  el("clear").disabled = busy || pendingCopy();
   el("csv").hidden = !isAli();
   el("csv").disabled = busy || !selected.size;
   el("next").hidden = !isAli();
@@ -77,8 +111,10 @@ function render() {
     button.setAttribute("aria-pressed", String(button.dataset.store === activeMarket));
     button.disabled = busy;
   }
-  el("heading").textContent = isAli() ? "Ofertas do AliExpress" : "Achados do Mercado Livre";
-  el("intro").textContent = isAli()
+  el("heading").textContent = isAli() ? "Ofertas do AliExpress" : isShopee() ? "Achados da Shopee" : "Achados do Mercado Livre";
+  el("intro").textContent = isShopee()
+    ? (pendingCopy() ? `${draft.pendingCopy.length} links copiados. Cole na Shopee e confirme para retirar apenas esse lote da fila.` : "Capture até 50 links por página. Copie tudo ou cole em lotes de 5 na Shopee.")
+    : isAli()
     ? "Capture os produtos, exporte e continue a revisão no sistema."
     : "Capture os produtos da página e copie os links selecionados.";
 }
@@ -91,7 +127,7 @@ for (const button of document.querySelectorAll("[data-store]")) {
     el("name").value = saved?.name || "";
     selected = new Set((saved?.selected || []).filter(i => Number.isInteger(i) && i >= 0 && i < draft.items.length).slice(0, limit()));
     await persist();
-    message(isAli() ? "AliExpress selecionado. Abra a página que deseja capturar." : "Mercado Livre selecionado. Abra a página que deseja capturar.");
+    message("Loja selecionada. Abra a página que deseja capturar.");
   }));
 }
 function rows() {
@@ -118,25 +154,31 @@ el("capture").addEventListener("click", () =>
       active: true,
       currentWindow: true,
     });
-    if (!tab?.id) throw new Error("Abra uma página do Mercado Livre ou AliExpress.");
+    if (!tab?.id) throw new Error("Abra uma página do Mercado Livre, Shopee ou AliExpress.");
     const [result] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: isAli() ? collectAliExpressProducts : collectProducts,
+      func: isAli() ? collectAliExpressProducts : isShopee() ? collectShopeeProducts : collectProducts,
     });
     if (!result?.result)
       throw new Error(
-        "Abra uma página de produtos do Mercado Livre ou AliExpress e tente novamente.",
+        "Abra uma página de produtos do Mercado Livre, Shopee ou AliExpress e tente novamente.",
       );
     const capture = result.result;
+    rememberCopied([]);
     // Repeated capture of the same page enriches the saved draft without duplicating links.
     if (!isAli() && draft.source_url !== capture.source_url) {
       draft.items = [];
+      draft.confirmedUrls = [];
       selected.clear();
     }
+    draft.source_url = capture.source_url;
+    filterCopied();
+    const copied = copiedOnPage();
     const byUrl = new Map(
       draft.items.map((item, index) => [item.product_url, index]),
     );
-    for (const item of capture.items) {
+    for (const item of (isShopee() ? capture.items.slice(0, 50) : capture.items)) {
+      if (ignoreCopied && copied.has(item.product_url)) continue;
       if (byUrl.has(item.product_url)) {
         const index = byUrl.get(item.product_url);
         draft.items[index] = {
@@ -144,7 +186,7 @@ el("capture").addEventListener("click", () =>
           price: item.price || draft.items[index].price,
           image_url: item.image_url || draft.items[index].image_url,
         };
-      } else if (draft.items.length < 500) {
+      } else if (draft.items.length < (isShopee() ? 50 : 500)) {
         byUrl.set(item.product_url, draft.items.length);
         draft.items.push(item);
         if (selected.size < limit()) selected.add(draft.items.length - 1);
@@ -185,11 +227,10 @@ el("clear").addEventListener("click", () =>
 );
 el("copy").addEventListener("click", () =>
   action(async () => {
-    await navigator.clipboard.writeText(
-      rows()
-        .map((item) => item.product_url)
-        .join("\n"),
-    );
+    const urls = (isShopee() ? draft.items : rows()).map(item => item.product_url);
+    await navigator.clipboard.writeText(urls.join("\n"));
+    rememberCopied(urls);
+    await persist();
     message("Links copiados na ordem selecionada.");
   }),
 );
@@ -200,14 +241,18 @@ el("name").addEventListener("change", () => {
 try {
   const saved = await chrome.storage.local.get([
     "savedDrafts",
+    "ignoreCopied",
+    "copiedByPage",
     "draft",
     "selected",
     "activeMarket",
     "name",
   ]);
   savedDrafts = saved.savedDrafts || {};
+  ignoreCopied = saved.ignoreCopied !== false;
+  copiedByPage = saved.copiedByPage || {};
   if (saved.draft?.items) draft = saved.draft;
-  activeMarket = saved.activeMarket === "aliexpress" || (!saved.activeMarket && draft.source_url.includes("aliexpress.com")) ? "aliexpress" : "mercado-livre";
+  activeMarket = ["mercado-livre", "shopee", "aliexpress"].includes(saved.activeMarket) ? saved.activeMarket : draft.source_url.includes("aliexpress.com") ? "aliexpress" : "mercado-livre";
   if (savedDrafts[activeMarket]?.draft) draft = savedDrafts[activeMarket].draft;
   selected = new Set(
     (savedDrafts[activeMarket]?.selected || saved.selected || [])
@@ -235,3 +280,45 @@ el("csv").addEventListener("click", () => action(async () => {
   await persist();
   message(`${rows().length} produtos exportados com os dados capturados. Importe este CSV no sistema, em AliExpress.`);
 }));
+
+
+el("copy-five").addEventListener("click", () => action(async () => {
+  if (!isShopee()) return;
+  if (pendingCopy()) {
+    const confirmed = new Set(draft.pendingCopy);
+    const remainingSelection = new Set(rows().map(item => item.product_url));
+    draft.items = draft.items.filter(item => !confirmed.has(item.product_url));
+    rememberCopied([...confirmed]);
+    draft.confirmedUrls = [];
+    draft.pendingCopy = [];
+    selected = new Set(draft.items.flatMap((item, index) => remainingSelection.has(item.product_url) ? [index] : []));
+    if (!selected.size) selected = new Set(draft.items.map((_, index) => index));
+    draft.id = crypto.randomUUID();
+    await persist();
+    message(`Colagem confirmada. ${confirmed.size} links retirados; ${draft.items.length} aguardando. Copie o próximo lote.`);
+    return;
+  }
+  const batch = rows().slice(0, 5).map(item => item.product_url);
+  if (!batch.length) return;
+  await navigator.clipboard.writeText(batch.join("\n"));
+  draft.pendingCopy = batch;
+  await persist();
+  message(`${batch.length} links copiados. Cole na Shopee e clique em Confirmar colagem.`);
+}));
+el("cancel-copy").addEventListener("click", () => action(async () => {
+  draft.pendingCopy = [];
+  await persist();
+  message("Cópia cancelada. Nenhum link foi retirado da fila.");
+}));
+
+
+el("ignore-copied").addEventListener("change", () => {
+  const checked = el("ignore-copied").checked;
+  return action(async () => {
+  ignoreCopied = checked;
+  await persist();
+  message(ignoreCopied
+    ? "Nas próximas capturas, produtos já copiados nesta página serão ignorados."
+    : "Filtro desativado. Capture novamente para incluir produtos já copiados.");
+  });
+});

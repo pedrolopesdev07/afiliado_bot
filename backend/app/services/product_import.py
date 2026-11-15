@@ -215,12 +215,12 @@ class ProductImporter:
         context = "\n".join(card["labels"])
         images = card["images"]
         current = re.search(
-            r'Agora:\s*([\d.]+)\s*reais(?:\s+com\s+(\d+)\s+centavos)?',
+            r'(?:Agora|Ahora):\s*([\d.]+)\s*(?:reais|reales)(?:\s+(?:com|con)\s+(\d+)\s+centavos)?',
             context,
             re.IGNORECASE,
         )
         previous = re.search(
-            r'Antes:\s*([\d.]+)\s*reais(?:\s+com\s+(\d+)\s+centavos)?',
+            r'Antes:\s*([\d.]+)\s*(?:reais|reales)(?:\s+(?:com|con)\s+(\d+)\s+centavos)?',
             context,
             re.IGNORECASE,
         )

@@ -279,6 +279,10 @@ async def process_batch(
             discount_snapshot=copy_data.discount_percentage,
             generated_text=generator.generate(copy_data, link),
             status=OfferStatus.ready,
+            commission_category=candidate.category_name,
+            estimated_direct_commission=candidate.estimated_direct_commission,
+            estimated_indirect_commission=candidate.estimated_indirect_commission,
+            estimated_coupon_commission=candidate.estimated_coupon_commission,
         )
         session.add(offer)
         await session.flush()
