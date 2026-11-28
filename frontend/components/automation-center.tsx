@@ -79,12 +79,13 @@ const statusColors: Record<string, string> = {
   "Em andamento": "#b87900", Enviados: "#248a3d",
   "Aguardando regras": "#b87900", "Com falha": "#d93025",
 };
-const marketplaceName = (value: string) =>
-  value === "mercado_livre"
-    ? "Mercado Livre"
-    : value === "shopee"
-      ? "Shopee"
-      : "Manual";
+const marketplaceNames: Record<string, string> = {
+  mercado_livre: "Mercado Livre",
+  shopee: "Shopee",
+  shein: "SHEIN",
+  aliexpress: "AliExpress",
+};
+const marketplaceName = (value: string) => marketplaceNames[value] || "Manual";
 const queueKey = (item: Queue) => `${item.channel ?? "telegram"}:${item.id}`;
 const statusName: Record<string, string> = {
   pending: "Aguardando envio",
@@ -747,6 +748,8 @@ function PublicationSettings({
             <option value="none">Sem preferência</option>
             <option value="shopee">Shopee primeiro</option>
             <option value="mercado_livre">Mercado Livre primeiro</option>
+            <option value="shein">SHEIN primeiro</option>
+            <option value="aliexpress">AliExpress primeiro</option>
           </select>
         </label>
 <p className="muted text-xs">A prioridade individual vem antes da preferência de plataforma.</p></section>
@@ -1203,7 +1206,7 @@ export default function AutomationCenter() {
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
           {[ ["Revisar", candidates.data?.length ?? 0], ["Programadas", queue.data?.filter(q => q.status === "pending" && q.scheduled_for && new Date(q.scheduled_for) > new Date()).length ?? 0], ["Prontas", queue.data?.filter(q => q.delay_reason === "ready").length ?? 0], ["Aguardando regras", queue.data?.filter(q => q.status === "pending" && q.delay_reason !== "ready" && q.delay_reason !== "scheduled").length ?? 0], ["Ofertas expiradas", new Set(queue.data?.filter(q => q.affiliate_expired && ["pending", "failed"].includes(q.status)).map(q => q.offer_id)).size], ["Com falha", queue.data?.filter(q => q.status === "failed").length ?? 0], ["Em andamento", queue.data?.filter(q => q.status === "processing").length ?? 0], ["Enviados", queue.data?.filter(q => q.status === "completed").length ?? 0] ].map(([label, count]) => <button type="button" key={label} onClick={() => {setTab(label === "Revisar" ? "review" : "queue"); setStatus(({"Em andamento": "processing", Enviados: "completed", Programadas: "scheduled", Prontas: "ready", "Aguardando regras": "rules", "Com falha": "failed", "Ofertas expiradas": "affiliate_expired"} as Record<string, string>)[String(label)] || ""); setMarketplace(""); setSearch(""); setQueueBotFilter(""); setQueueGroupFilter(""); setSelectedQueue([]); window.setTimeout(() => document.getElementById("automation-content")?.scrollIntoView({behavior: "smooth", block: "start"}), 0);}} className="automation-status rounded-xl border p-3 text-left cursor-pointer hover:brightness-95 focus-visible:ring-2" style={{ "--status-color": statusColors[String(label)] } as React.CSSProperties}><p className="text-sm font-semibold">{label}</p><p className="text-2xl font-bold">{count}</p></button>)}
         </div>
-        <p className="muted text-xs">Revisão: {candidates.data?.filter(q => q.marketplace === "mercado_livre").length ?? 0} Mercado Livre · {candidates.data?.filter(q => q.marketplace === "shopee").length ?? 0} Shopee. Publicação conta envios por grupo. Atualização a cada 10 segundos.</p>
+        <p className="muted text-xs">Revisão: {Object.entries(marketplaceNames).map(([marketplace, name]) => `${candidates.data?.filter(item => item.marketplace === marketplace).length ?? 0} ${name}`).join(" · ")}. Publicação conta envios por grupo. Atualização a cada 10 segundos.</p>
       </section>
       <CommissionReminder />
       <nav aria-label="Etapas da automação" className="flex flex-wrap gap-2">
@@ -1306,6 +1309,8 @@ export default function AutomationCenter() {
               <option value="">Todos os marketplaces</option>
               <option value="shopee">Shopee</option>
               <option value="mercado_livre">Mercado Livre</option>
+              <option value="shein">SHEIN</option>
+              <option value="aliexpress">AliExpress</option>
               <option value="manual">Manual</option>
             </select>
           </label>

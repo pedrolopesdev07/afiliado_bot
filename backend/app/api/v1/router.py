@@ -15,6 +15,7 @@ from app.api.v1.link_imports import router as link_imports_router
 from app.api.v1.maintenance import router as maintenance_router
 from app.api.v1.mercado_livre import router as mercado_livre_router
 from app.api.v1.offer_workflow import router as offer_workflow_router
+from app.api.v1.shein import router as shein_router
 from app.api.v1.whatsapp import router as whatsapp_router
 from app.core.config import get_settings
 from app.core.security import create_access_token, decrypt_token, encrypt_token, verify_password
@@ -51,6 +52,7 @@ from app.services.affiliate_lifetime import expired_offer_count, require_valid_l
 from app.services.commissions import apply_offer_commission, estimate_commissions
 from app.services.copy import CopyGenerator
 from app.services.product_import import ProductImporter, ProductImportError
+from app.services.product_audience import QuizAudience, classify_audience, matches_quiz
 from app.services.telegram import TelegramDeliveryUnknown, TelegramError, TelegramService
 
 router = APIRouter()
@@ -62,6 +64,7 @@ router.include_router(maintenance_router)
 router.include_router(automation_router)
 router.include_router(mercado_livre_router)
 router.include_router(aliexpress_router)
+router.include_router(shein_router)
 router.include_router(link_imports_router)
 router.include_router(offer_workflow_router)
 router.include_router(whatsapp_router)
@@ -243,12 +246,21 @@ async def delete_destination(
 
 
 @router.get("/offers", response_model=list[OfferOut])
-async def offers(user: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
-    return (
+async def offers(
+    user: User = Depends(current_user), session: AsyncSession = Depends(get_session),
+    publico: QuizAudience | None = None, incluir_unissex: bool = True,
+):
+    items = (
         await session.scalars(
             select(Offer).where(Offer.user_id == user.id).options(selectinload(Offer.product)).order_by(Offer.created_at.desc())
         )
     ).all()
+    if publico is None:
+        return items
+    return [item for item in items if matches_quiz(
+        classify_audience(item.product.title, item.product.category, item.product.description),
+        publico, incluir_unissex,
+    )]
 
 
 @router.get("/logs", response_model=list[OfferLogOut])

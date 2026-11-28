@@ -1,4 +1,5 @@
 import random
+import re
 from decimal import Decimal
 from enum import StrEnum
 
@@ -66,6 +67,28 @@ def brl(value: Decimal) -> str:
     return f"R$ {value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
+SHEIN_PRICE_HOOK = "🔥 OLHA ESSE PREÇO!"
+SHEIN_COMBO_HOOK = "👗 Vale combinar com outras peças e conferir os cupons disponíveis para montar seu combo de descontos!"
+
+
+def shein_promotion_copy(text: str, discount: int | None) -> str:
+    if discount == 0:
+        # Do not match the zero in 10%, 20% or a nonzero decimal percentage.
+        parts = re.split(r"(https?://\S+)", text)
+        text = "".join(
+            part if index % 2 else re.sub(
+                r"(?<![\d.,])0(?:[.,]0+)?\s*%[ \t]*(?:OFF\b)?",
+                SHEIN_PRICE_HOOK, part, flags=re.IGNORECASE,
+            )
+            for index, part in enumerate(parts)
+        )
+        if SHEIN_PRICE_HOOK not in text:
+            text = f"{SHEIN_PRICE_HOOK}\n\n{text}"
+    elif discount is not None and 1 <= discount <= 9 and SHEIN_COMBO_HOOK not in text:
+        text = f"{SHEIN_COMBO_HOOK}\n\n{text}"
+    return text
+
+
 class CopyGenerator:
     def __init__(self, rng: random.Random | None = None):
         self.rng = rng or random.Random()
@@ -78,7 +101,7 @@ class CopyGenerator:
         if product.original_price is not None:
             lines.append(f"De: {brl(product.original_price)}")
         lines.append(f"Por: {brl(product.price)}")
-        if product.discount_percentage is not None:
+        if product.discount_percentage is not None and product.discount_percentage > 0:
             lines += ["", f"💸 {product.discount_percentage}% OFF"]
         if product.installments and product.installment_value:
             lines.append(f"Em {product.installments}x de {brl(product.installment_value)}")
@@ -91,4 +114,7 @@ class CopyGenerator:
             "🛒 PEGAR OFERTA:",
             affiliate_url or product.product_url,
         ]
-        return "\n".join(lines)
+        text = "\n".join(lines)
+        if getattr(product, "marketplace", None) == "shein":
+            text = shein_promotion_copy(text, product.discount_percentage)
+        return text

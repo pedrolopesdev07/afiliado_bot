@@ -1,3 +1,5 @@
+import { collectSheinProducts } from "./shein-collector.js";
+import { prepareSheinEarnCapture } from "./shein-earn.js";
 import { collectShopeeProducts } from "./shopee-collector.js";
 import { collectProducts } from "./collector.js";
 import { collectAliExpressProducts } from "./aliexpress-collector.js";
@@ -11,6 +13,18 @@ let savedDrafts = {};
 let activeMarket = "mercado-livre";
 let ignoreCopied = true;
 let copiedByPage = {};
+let latestEarnCapture = null;
+function mergeEarnCapture() {
+  if (!isShein() || latestEarnCapture?.source_url !== draft.source_url) return;
+  const captured = new Map((latestEarnCapture.items || [])
+    .filter(item => item.affiliate_url && item.share_text)
+    .map(item => [item.external_id, item]));
+  draft.items = draft.items.map(item => {
+    const result = captured.get(item.external_id);
+    return result ? {...item, affiliate_url: result.affiliate_url, share_text: result.share_text,
+      affiliate_generated_at: result.affiliate_generated_at} : item;
+  });
+}
 const pageKey = () => JSON.stringify([activeMarket, draft.source_url]);
 function copiedOnPage() {
   return new Set([...(copiedByPage[pageKey()] || []), ...(draft.confirmedUrls || [])]);
@@ -26,10 +40,11 @@ function filterCopied() {
   selected = new Set(draft.items.flatMap((item, index) => chosen.has(item.product_url) ? [index] : []));
   if (!selected.size && chosen.size) selected = new Set(draft.items.slice(0, limit()).map((_, index) => index));
 }
+const isShein = () => activeMarket === "shein";
 const isAli = () => activeMarket === "aliexpress";
 const isShopee = () => activeMarket === "shopee";
 const pendingCopy = () => isShopee() && draft.pendingCopy?.length > 0;
-const limit = () => isAli() ? 150 : isShopee() ? 50 : 30;
+const limit = () => isAli() ? 150 : isShopee() ? 50 : isShein() ? 100 : 30;
 const market = () => activeMarket;
 function message(text, error = false) {
   el("message").textContent = text;
@@ -48,6 +63,17 @@ async function persist() {
   });
 }
 function render() {
+  const earned = isShein() ? rows().filter(item => item.affiliate_url && item.share_text) : [];
+  el("shein-earn").hidden = !isShein() || draft.source_type !== "shein_affiliate";
+  el("shein-earn").disabled = busy || !selected.size;
+  el("shein-copy-messages").hidden = !isShein();
+  el("shein-copy-messages").disabled = busy || !earned.length;
+  el("shein-load-earn").hidden = !isShein() || !latestEarnCapture?.completed;
+  el("shein-load-earn").disabled = busy;
+  el("shein-load-earn").textContent = `Carregar ${latestEarnCapture?.completed || 0} resultados do Ganhe`;
+  el("shein-export").hidden = !isShein();
+  el("shein-export").disabled = busy || !selected.size;
+  el("shein-filter").hidden = !isShein();
   el("ignore-copied").checked = ignoreCopied;
   el("ignore-copied").disabled = busy || pendingCopy();
   el("products").replaceChildren();
@@ -77,6 +103,11 @@ function render() {
       ? `R$ ${Number(item.price).toLocaleString("pt-BR", { minimumFractionDigits: 2 })} · conferir condições`
       : "Preço não identificado — complete na revisão";
     span.append(price);
+    if (item.affiliate_url && item.share_text) {
+      const status = document.createElement("small");
+      status.textContent = "Link afiliado e mensagem capturados pelo Ganhe";
+      span.append(status);
+    }
     if (item.image_url) {
       const image = document.createElement("img");
       image.src = item.image_url;
@@ -93,6 +124,8 @@ function render() {
     `${selected.size}/${limit()} selecionados · ${draft.items.length} capturados`;
   el("copy").disabled = busy || pendingCopy() || !(isShopee() ? draft.items.length : selected.size);
   el("copy").textContent = isShopee() ? "Copiar tudo" : "Copiar links";
+  if (isShein() && earned.length) el("copy").textContent = `Copiar ${earned.length} links afiliados`;
+  else if (isShein() && draft.source_type === "shein_affiliate") el("copy").textContent = "Copiar links originais";
   el("copy-five").hidden = !isShopee();
   el("copy-five").disabled = busy || (!pendingCopy() && !selected.size);
   el("copy-five").textContent = pendingCopy() ? "Confirmar colagem" : "Copiar 5 links";
@@ -103,7 +136,8 @@ function render() {
   el("clear").disabled = busy || pendingCopy();
   el("csv").hidden = !isAli();
   el("csv").disabled = busy || !selected.size;
-  el("next").hidden = !isAli();
+  el("next").hidden = !isAli() && !isShein();
+  el("next").textContent = `Próximos ${limit()}`;
   el("next").disabled = busy || draft.items.length <= limit();
   el("select").textContent = `Selecionar primeiros ${limit()}`;
   document.body.dataset.market = activeMarket;
@@ -111,8 +145,8 @@ function render() {
     button.setAttribute("aria-pressed", String(button.dataset.store === activeMarket));
     button.disabled = busy;
   }
-  el("heading").textContent = isAli() ? "Ofertas do AliExpress" : isShopee() ? "Achados da Shopee" : "Achados do Mercado Livre";
-  el("intro").textContent = isShopee()
+  el("heading").textContent = isShein() ? "Achados da SHEIN" : isAli() ? "Ofertas do AliExpress" : isShopee() ? "Achados da Shopee" : "Achados do Mercado Livre";
+  el("intro").textContent = isShein() ? (draft.source_type === "shein_affiliate" ? "Selecione os produtos e toque em Capturar pelo Ganhe. O painel na página salva o link afiliado e a mensagem gerados pela SHEIN." : "Capture categorias e promoções, copie os links e baixe a captura para revisar no OfertaBot.") : isShopee()
     ? (pendingCopy() ? `${draft.pendingCopy.length} links copiados. Cole na Shopee e confirme para retirar apenas esse lote da fila.` : "Capture até 50 links por página. Copie tudo ou cole em lotes de 5 na Shopee.")
     : isAli()
     ? "Capture os produtos, exporte e continue a revisão no sistema."
@@ -126,6 +160,7 @@ for (const button of document.querySelectorAll("[data-store]")) {
     draft = saved?.draft || { id: crypto.randomUUID(), source_url: "", items: [] };
     el("name").value = saved?.name || "";
     selected = new Set((saved?.selected || []).filter(i => Number.isInteger(i) && i >= 0 && i < draft.items.length).slice(0, limit()));
+    mergeEarnCapture();
     await persist();
     message("Loja selecionada. Abra a página que deseja capturar.");
   }));
@@ -154,16 +189,17 @@ el("capture").addEventListener("click", () =>
       active: true,
       currentWindow: true,
     });
-    if (!tab?.id) throw new Error("Abra uma página do Mercado Livre, Shopee ou AliExpress.");
+    if (!tab?.id) throw new Error("Abra uma página do Mercado Livre, Shopee, AliExpress ou SHEIN.");
     const [result] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: isAli() ? collectAliExpressProducts : isShopee() ? collectShopeeProducts : collectProducts,
+      func: isShein() ? collectSheinProducts : isAli() ? collectAliExpressProducts : isShopee() ? collectShopeeProducts : collectProducts,
     });
     if (!result?.result)
       throw new Error(
-        "Abra uma página de produtos do Mercado Livre, Shopee ou AliExpress e tente novamente.",
+        "Abra uma página de produtos do Mercado Livre, Shopee, AliExpress ou SHEIN e tente novamente.",
       );
     const capture = result.result;
+    if (isShein() && el("promotions-only").checked) capture.items = capture.items.filter(item => item.discount_percentage > 0 || item.is_promotion);
     rememberCopied([]);
     // Repeated capture of the same page enriches the saved draft without duplicating links.
     if (!isAli() && draft.source_url !== capture.source_url) {
@@ -172,6 +208,7 @@ el("capture").addEventListener("click", () =>
       selected.clear();
     }
     draft.source_url = capture.source_url;
+    draft.source_type = capture.source_type;
     filterCopied();
     const copied = copiedOnPage();
     const byUrl = new Map(
@@ -227,9 +264,11 @@ el("clear").addEventListener("click", () =>
 );
 el("copy").addEventListener("click", () =>
   action(async () => {
-    const urls = (isShopee() ? draft.items : rows()).map(item => item.product_url);
+    const earned = isShein() ? rows().filter(item => item.affiliate_url && item.share_text) : [];
+    const copied = earned.length ? earned : isShopee() ? draft.items : rows();
+    const urls = copied.map(item => earned.length ? item.affiliate_url : item.product_url);
     await navigator.clipboard.writeText(urls.join("\n"));
-    rememberCopied(urls);
+    rememberCopied(copied.map(item => item.product_url));
     await persist();
     message("Links copiados na ordem selecionada.");
   }),
@@ -247,12 +286,14 @@ try {
     "selected",
     "activeMarket",
     "name",
+    "sheinEarnCapture",
   ]);
   savedDrafts = saved.savedDrafts || {};
   ignoreCopied = saved.ignoreCopied !== false;
   copiedByPage = saved.copiedByPage || {};
+  latestEarnCapture = saved.sheinEarnCapture || null;
   if (saved.draft?.items) draft = saved.draft;
-  activeMarket = ["mercado-livre", "shopee", "aliexpress"].includes(saved.activeMarket) ? saved.activeMarket : draft.source_url.includes("aliexpress.com") ? "aliexpress" : "mercado-livre";
+  activeMarket = ["mercado-livre", "shopee", "aliexpress", "shein"].includes(saved.activeMarket) ? saved.activeMarket : draft.source_url.includes("aliexpress.com") ? "aliexpress" : "mercado-livre";
   if (savedDrafts[activeMarket]?.draft) draft = savedDrafts[activeMarket].draft;
   selected = new Set(
     (savedDrafts[activeMarket]?.selected || saved.selected || [])
@@ -260,6 +301,7 @@ try {
       .slice(0, limit()),
   );
   el("name").value = savedDrafts[activeMarket]?.name || saved.name || "";
+  mergeEarnCapture();
   render();
 } catch {
   message("Não foi possível recuperar a captura local.", true);
@@ -321,4 +363,51 @@ el("ignore-copied").addEventListener("change", () => {
     ? "Nas próximas capturas, produtos já copiados nesta página serão ignorados."
     : "Filtro desativado. Capture novamente para incluir produtos já copiados.");
   });
+});
+
+
+el("shein-export").addEventListener("click", () => action(async () => {
+  const payload = {source_url: draft.source_url, items: rows()};
+  const url = URL.createObjectURL(new Blob([JSON.stringify(payload)], {type: "application/json"}));
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `shein-produtos-${draft.id}.json`;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  message("Captura exportada. Importe no minerador SHEIN do OfertaBot.");
+}));
+
+el("shein-earn").addEventListener("click", () => action(async () => {
+  const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
+  if (!tab?.id) throw new Error("Abra o Centro de Afiliados da SHEIN.");
+  const [result] = await chrome.scripting.executeScript({
+    target: {tabId: tab.id}, func: prepareSheinEarnCapture,
+    args: [{run_id: crypto.randomUUID(), items: rows()}],
+  });
+  if (!result?.result) throw new Error("Não foi possível preparar a captura pelo Ganhe.");
+  latestEarnCapture = result.result;
+  message("Painel preparado na página. Feche a extensão e toque em Iniciar captura.");
+}));
+el("shein-copy-messages").addEventListener("click", () => action(async () => {
+  const captured = rows().filter(item => item.affiliate_url && item.share_text);
+  await navigator.clipboard.writeText(captured.map(item => item.share_text).join("\n\n"));
+  message(`${captured.length} mensagens da SHEIN copiadas.`);
+}));
+el("shein-load-earn").addEventListener("click", () => action(async () => {
+  if (!latestEarnCapture) return;
+  const items = latestEarnCapture.items.filter(item => item.affiliate_url && item.share_text);
+  draft = {id: crypto.randomUUID(), source_url: latestEarnCapture.source_url, source_type: "shein_affiliate", items};
+  selected = new Set(items.map((_, index) => index));
+  await persist();
+  message(`${items.length} produtos carregados com o link afiliado e a mensagem do Ganhe.`);
+}));
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area !== "local" || !changes.sheinEarnCapture) return;
+  latestEarnCapture = changes.sheinEarnCapture.newValue || null;
+  if (!isShein()) return;
+  mergeEarnCapture();
+  render();
+  persist().catch(() => message("Falha ao salvar o resultado local do Ganhe.", true));
 });

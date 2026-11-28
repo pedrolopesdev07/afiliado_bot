@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "OfertaBot - Mercado Livre, Shopee e AliExpress",
-  "version": "1.4.1",
-  "description": "Capture produtos, copie links da Shopee em lotes de 5 e exporte produtos do AliExpress.",
+  "name": "OfertaBot - Mercado Livre, Shopee, AliExpress e SHEIN",
+  "version": "1.6.0",
+  "description": "Capture produtos e copie links do Mercado Livre, Shopee, AliExpress e SHEIN para revisar no OfertaBot.",
   "permissions": [
     "activeTab",
     "scripting",

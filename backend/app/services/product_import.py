@@ -119,6 +119,7 @@ class ProductImporter:
         "meli.la",
         "shopee.com.br",
         "shope.ee",
+        "shein.com",
     )
 
     def _validate_url(self, value: str) -> str:
@@ -128,9 +129,9 @@ class ProductImporter:
             if parsed.scheme not in {"http", "https"} or not host:
                 raise ValueError
         except ValueError as exc:
-            raise ProductImportError("Informe um link válido do Mercado Livre ou da Shopee.") from exc
+            raise ProductImportError("Informe um link válido do Mercado Livre, Shopee ou SHEIN.") from exc
         if not any(host == domain or host.endswith(f".{domain}") for domain in self.allowed_domains):
-            raise ProductImportError("Por enquanto, use um link do Mercado Livre ou da Shopee.")
+            raise ProductImportError("Use um link do Mercado Livre, Shopee ou SHEIN.")
         try:
             addresses = {item[4][0] for item in socket.getaddrinfo(host, None)}
         except OSError as exc:
@@ -201,6 +202,37 @@ class ProductImporter:
             return Decimal(cleaned)
         except (InvalidOperation, ValueError):
             return None
+
+    def _shein_original_price(self, html: str, identity: str, price: Decimal) -> Decimal | None:
+        # Read inert page data only; never execute the site's JavaScript. The
+        # SEO offer and retail price must describe the same product and price.
+        match = re.search(r"window\.gbRawData\s*=\s*", html)
+        if not match:
+            return None
+        try:
+            data, _ = json.JSONDecoder().raw_decode(html[match.end():])
+        except (json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        modules = data.get("modules")
+        if not isinstance(modules, dict):
+            return None
+        product = modules.get("productInfo")
+        prices = modules.get("priceInfo")
+        if not isinstance(product, dict) or str(product.get("goods_id")) != identity or not isinstance(prices, dict):
+            return None
+        sale, retail = prices.get("salePrice"), prices.get("retailPrice")
+        if not isinstance(sale, dict) or not isinstance(retail, dict):
+            return None
+        # amountWithSymbol establishes the currency of this separate price pair.
+        if not all(str(value.get("amountWithSymbol", "")).startswith("R$") for value in (sale, retail)):
+            return None
+        current = self._decimal(sale.get("amount"))
+        original = self._decimal(retail.get("amount"))
+        if current == price and original is not None and original > price:
+            return original
+        return None
 
     def _import_mercado_livre_social(self, html: str) -> ImportedProduct:
         parser = SocialCardParser()
@@ -358,6 +390,15 @@ class ProductImporter:
         host = (urlparse(final_url).hostname or "").lower()
         marketplace = "mercado_livre" if "mercado" in host or "meli.la" in host else "shopee"
         match = re.search(r"(?:MLB-?|item/)([A-Za-z0-9]+)", final_url, re.IGNORECASE)
+        if host == "shein.com" or host.endswith(".shein.com"):
+            marketplace = "shein"
+            match = re.search(r"-p-(\d+)\.html$", urlparse(final_url).path)
+            if not match:
+                raise ProductImportError("Use um link de produto SHEIN ou um link afiliado que abra o produto.")
+            currency = offers.get("priceCurrency") or parser.meta.get("product:price:currency")
+            if currency != "BRL":
+                raise ProductImportError("A SHEIN precisa informar o preço em BRL. Use o link brasileiro ou importe a captura da extensão.")
+            original = self._shein_original_price(html, match.group(1), price) or original
         external_id = match.group(1) if match else hashlib.sha256(final_url.encode()).hexdigest()[:24]
         discount = None
         if original and original > price:

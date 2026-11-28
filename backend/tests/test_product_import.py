@@ -9,6 +9,37 @@ from app.services.product_import import ImportedProduct, ProductImporter, Produc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("identity,sale,retail,symbol,expected", [
+    ("123", "70.67", "100.95", "R$", Decimal("100.95")),
+    ("999", "70.67", "100.95", "R$", None),
+    ("123", "80.00", "100.95", "R$", None),
+    ("123", "70.67", "70.67", "R$", None),
+    ("123", "70.67", "100.95", "$", None),
+])
+async def test_shein_original_requires_same_product_price_and_currency(monkeypatch, identity, sale, retail, symbol, expected):
+    url = "https://br.shein.com/product-p-123.html"
+    product = {"@type": "Product", "name": "Blusa", "image": "https://example.test/i.jpg",
+               "offers": {"price": "70.67", "priceCurrency": "BRL"}}
+    data = {"modules": {"productInfo": {"goods_id": identity}, "priceInfo": {
+        "salePrice": {"amount": sale, "amountWithSymbol": symbol + sale},
+        "retailPrice": {"amount": retail, "amountWithSymbol": symbol + retail},
+    }}}
+    html = (f'<script type="application/ld+json">{json.dumps(product)}</script>'
+            f'<script>window.gbRawData = {json.dumps(data)}; throw new Error("never execute");</script>')
+    importer = ProductImporter()
+    monkeypatch.setattr(importer, "_download", AsyncMock(return_value=(url, html)))
+    result = await importer.import_url(url)
+    assert result.original_price == expected
+    assert result.price == Decimal("70.67")
+    assert result.discount_percentage == (29 if expected else None)
+
+
+@pytest.mark.parametrize("html", ["", "window.gbRawData = broken", "window.gbRawData = null", 'window.gbRawData = {"modules": []}'])
+def test_shein_original_tolerates_absent_or_changed_page_data(html):
+    assert ProductImporter()._shein_original_price(html, "123", Decimal("70.67")) is None
+
+
+@pytest.mark.asyncio
 async def test_imports_product_from_json_ld(monkeypatch):
     payload = {
         "@context": "https://schema.org",

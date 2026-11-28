@@ -19,7 +19,7 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 let ws;
 const server = createServer(async (req, res) => {
   const filename = new URL(req.url, "http://localhost").pathname.slice(1) || "popup.html";
-  if (!["popup.html", "popup.css", "popup.js", "collector.js", "shopee-collector.js", "aliexpress-collector.js", "csv.js"].includes(filename)) { res.writeHead(404).end(); return; }
+  if (!["popup.html", "popup.css", "popup.js", "collector.js", "shopee-collector.js", "shein-collector.js", "shein-earn.js", "aliexpress-collector.js", "csv.js"].includes(filename)) { res.writeHead(404).end(); return; }
   res.setHeader("Content-Type", filename.endsWith("js") ? "text/javascript" : filename.endsWith("css") ? "text/css" : "text/html");
   res.end(await readFile(join(root, filename)));
 });
@@ -252,6 +252,149 @@ try {
   await until(`document.body.dataset.market === "shopee" && document.getElementById("count")?.textContent.includes("/50")`);
   assert.equal(await evaluate(`document.getElementById("ignore-copied").checked`), false);
   console.log("PASS: copied-product filter on/off, per-page history, persistence across clear/navigation and popup reopen");
+  const sheinProducts = {source_url: "https://br.shein.com/Women-c-1780.html", items: Array.from({length: 105}, (_, index) => ({
+    title: `Conjunto SHEIN ${index}`, product_url: `https://br.shein.com/Conjunto-p-${1000 + index}.html`,
+    price: "47.92", original_price: null, discount_percentage: index ? 40 : 0,
+    sales_count: 2400, national_shipping: true, category_name: "Conjuntos", image_url: "", currency: "BRL",
+  }))};
+  await evaluate(`document.querySelector('[data-store="shein"]').click()`);
+  await until(`document.body.dataset.market === "shein" && !document.getElementById("capture").disabled`);
+  await evaluate(`testState.capture = ${JSON.stringify(sheinProducts)}; document.getElementById("capture").click()`);
+  await until(`document.querySelectorAll(".product").length === 105 && !document.getElementById("capture").disabled`);
+  assert.equal(await evaluate(`document.querySelectorAll(".product input:checked").length`), 100);
+  await evaluate(`document.getElementById("copy").click()`);
+  await until(`!document.getElementById("capture").disabled`);
+  assert.equal((await evaluate(`testState.copied`)).split("\n").length, 100);
+  await evaluate(`document.getElementById("next").click()`);
+  await until(`document.querySelectorAll(".product input:checked").length === 5 && !document.getElementById("capture").disabled`);
+  await evaluate(`window.exportedBlob = null; URL.createObjectURL = blob => { window.exportedBlob = blob; return "blob:test"; }; HTMLAnchorElement.prototype.click = function() {}; document.getElementById("shein-export").click()`);
+  await until(`window.exportedBlob !== null && !document.getElementById("capture").disabled`);
+  const exportedShein = JSON.parse(await evaluate(`window.exportedBlob.text()`));
+  assert.equal(exportedShein.items.length, 5);
+  assert.equal(exportedShein.items[0].product_url, sheinProducts.items[100].product_url);
+  await evaluate(`document.getElementById("ignore-copied").click();`);
+  await until(`!document.getElementById("capture").disabled`);
+  await evaluate(`testState.capture.source_url += "?discount=1"; document.getElementById("promotions-only").checked = true; document.getElementById("capture").click()`);
+  await until(`document.querySelectorAll(".product").length === 104 && !document.getElementById("capture").disabled`);
+  console.log("PASS: SHEIN draft, 100-product selection, clipboard, next batch, JSON export and promotion filtering");
+
+  const sheinSource = (await readFile(join(root, "shein-collector.js"), "utf8")).replace("export function", "function");
+  const sheinFixture = `<h1>Conjuntos femininos</h1><ul>
+    <li><a href="https://br.shein.com/Conjunto-p-534971431.html?x=1" title="Conjunto feminino">Conjunto</a><span>Economize R$31,98</span><span>-40%</span><span>R$47,92</span><span>2,4k+ vendido</span><span>Envio Nacional</span></li>
+    <li><a href="https://br.shein.com/Conjunto-p-534971431.html" title="Conjunto feminino">Repetido</a><span>R$47,92</span></li>
+    <li><a href="https://br.shein.com/Sapato-p-123.html" title="Sapato confortável">Sapato</a><span class="product-item__price">R$50,20</span><del>R$79,90</del><span>100+ vendido</span></li>
+    <li><a href="https://br.shein.com/Cinto-p-124.html" title="Cinto preto">Cinto</a><span>R$12,13</span><span>55% OFF</span></li>
+    <li><a href="https://br.shein.com/Camisa-p-125.html" title="Camisa polo">Camisa</a><span>R$90,36</span><span>Oferta Relâmpago</span></li>
+    <li hidden><a href="https://br.shein.com/Oculto-p-456.html">Produto oculto</a></li>
+    <li><a href="https://shein.com.evil.test/Produto-p-789.html">Produto externo</a></li></ul>`;
+  await evaluate(`document.body.innerHTML = ${JSON.stringify(sheinFixture)}`);
+  const sheinCapture = await evaluate(`(() => {const location = new URL("https://br.shein.com/Women-c-1780.html"); ${sheinSource}; return collectSheinProducts();})()`);
+  assert.equal(sheinCapture.items.length, 4);
+  assert.equal(sheinCapture.items[0].price, "47.92");
+  assert.equal(sheinCapture.items[0].sales_count, 2400);
+  assert.equal(sheinCapture.items[0].discount_percentage, 40);
+  assert.equal(sheinCapture.items[0].national_shipping, true);
+  assert.equal(sheinCapture.items[1].original_price, "79.90");
+  assert.equal(sheinCapture.items[1].price, "50.20");
+  assert.equal(sheinCapture.items[2].discount_percentage, 55);
+  assert.equal(sheinCapture.items[3].is_promotion, true);
+  assert.equal(sheinCapture.items[3].discount_percentage, 0);
+  console.log("PASS: SHEIN DOM capture, savings excluded from price, discount, sales, original price, hidden/foreign links and identity deduplication");
+  const affiliateFixture = `<main>
+    <div data-id="498596464" class="newStyle_commodityCard__one"><div class="index-home_commodityCard__two">
+      <div class="index-home_imageContainer__three"><img src="https://img.ltwebstatic.com/product.webp" data-src="http://img.ltwebstatic.com/product.jpg" alt=""><img src="https://sheinh5.ltwebstatic.com/heart.svg"></div>
+      <span class="index-home_goodsName__four">SHEGLAM Corretor de Cor</span>
+      <div class="index-home_earn__five"><span>New. R$4,99</span><span>+ R$30,00 Extra</span></div>
+      <span class="index-home_amount__six">R$24,95</span><div class="index-home_discounts__seven">-19<span>%</span></div>
+      <span class="card-item_soldDetail__eight">2.3k+</span><span>vendido</span><div class="card-item_inMark__nine">em Creme Corretivo</div>
+      <button>Ganhe</button></div></div>
+    <div data-id="19671194" class="newStyle_commodityCard__ten"><div class="check-commodity-card-merchant-cps_commodityCard__eleven">
+      <div class="check-commodity-card-merchant-cps_imageContainer__twelve"><img src="https://img.ltwebstatic.com/second.webp" alt=""></div>
+      <span class="check-commodity-card-merchant-cps_goodsName__thirteen">SHEGLAM Pó Fixador</span>
+      <div class="check-commodity-card-merchant-cps_earn__fourteen">New. R$8,79 + R$30,00 Extra Ret. R$1,76</div>
+      <span class="check-commodity-card-merchant-cps_amount__fifteen">R$43,95</span><div class="check-commodity-card-merchant-cps_discounts__sixteen">-17<span>%</span></div>
+      <span class="card-item_soldDetail__seventeen">300+</span><span>vendido</span><button>Ganhe</button></div></div>
+    <div data-id="498596464" class="newStyle_commodityCard__duplicate"><span class="index-home_goodsName__four">Duplicado</span></div>
+    <div data-id="999" class="newStyle_commodityCard__hidden" hidden><span class="index-home_goodsName__four">Produto oculto</span></div>
+    <div data-id="not-a-product" class="newStyle_commodityCard__invalid"><span class="index-home_goodsName__four">ID inválido</span></div>
+  </main>`;
+  await evaluate(`document.body.innerHTML = ${JSON.stringify(affiliateFixture)}`);
+  const affiliateCapture = await evaluate(`(() => {const location = new URL("https://m.shein.com/br/affiliate?source=mecenter"); ${sheinSource}; return collectSheinProducts();})()`);
+  assert.equal(affiliateCapture.items.length, 2);
+  assert.equal(affiliateCapture.source_type, "shein_affiliate");
+  assert.equal(affiliateCapture.items[0].product_url, "https://br.shein.com/product-p-498596464.html");
+  assert.equal(affiliateCapture.items[0].price, "24.95");
+  assert.equal(affiliateCapture.items[0].sales_count, 2300);
+  assert.equal(affiliateCapture.items[0].discount_percentage, 19);
+  assert.equal(affiliateCapture.items[0].category_name, "Creme Corretivo");
+  assert.equal(affiliateCapture.items[0].image_url, "https://img.ltwebstatic.com/product.webp");
+  assert.equal(affiliateCapture.items[0].affiliate_url, undefined);
+  assert.equal(affiliateCapture.items[1].price, "43.95");
+  assert.equal(affiliateCapture.items[1].sales_count, 300);
+  console.log("PASS: SHEIN affiliate-center card variants, data-id product links, commission/bonus excluded from price, CDN image, sales and deduplication");
+  const earnSource = (await readFile(join(root, "shein-earn.js"), "utf8")).replace("export function", "function");
+  await evaluate(`window.earnMode = "normal";
+    for (const card of document.querySelectorAll('[data-id]')) {
+      const earn = [...card.querySelectorAll('button')].find(button => button.textContent === 'Ganhe');
+      if (!earn) continue;
+      earn.onclick = () => setTimeout(() => {
+        if (window.earnMode === "stall") return;
+        const modal = document.createElement('div'); modal.className = 'style_shareContainer__fixture';
+        const content = document.createElement('div'); content.className = 'style_previewContent__fixture';
+        const id = window.earnMode === 'duplicate' ? '498596464' : card.dataset.id;
+        content.textContent = card.querySelector('[class*="_goodsName__"]').textContent + '\\nOferta gerada pela SHEIN\\nhttps://onelink.shein.com/earned-' + id + '?tracking=kept';
+        const close = document.createElement('div'); close.className = 'style_close__fixture'; close.textContent='Fechar'; close.onclick=()=>modal.remove();
+        modal.append(content,close);document.body.append(modal);
+      }, 80);
+    }
+  `);
+  const prepareEarn = config => evaluate(`(() => {const location = new URL("https://m.shein.com/br/affiliate?source=mecenter"); ${earnSource}; return prepareSheinEarnCapture(${JSON.stringify(config)});})()`);
+  const earnConfig = {run_id: "earn-test", items: affiliateCapture.items};
+  assert.equal((await prepareEarn(earnConfig)).status, "ready");
+  await evaluate(`document.querySelector('#ofertabot-shein-earn button').click()`);
+  assert.equal((await prepareEarn({...earnConfig, run_id: "concurrent"})).run_id, "earn-test");
+  await until(`testState.stored.sheinEarnCapture?.status === "completed"`);
+  const firstEarn = await evaluate(`testState.stored.sheinEarnCapture`);
+  assert.equal(firstEarn.completed, 2);
+  assert.equal(firstEarn.items[0].affiliate_url, "https://onelink.shein.com/earned-498596464?tracking=kept");
+  assert.ok(firstEarn.items[1].share_text.includes("SHEGLAM Pó Fixador"));
+  assert.ok(firstEarn.items[0].affiliate_generated_at);
+  await evaluate(`window.earnMode = "duplicate"`);
+  await prepareEarn({...earnConfig, run_id: "duplicate-test"});
+  await evaluate(`document.querySelector('#ofertabot-shein-earn button').click()`);
+  await until(`testState.stored.sheinEarnCapture?.run_id === "duplicate-test" && testState.stored.sheinEarnCapture.status === "paused"`);
+  assert.equal(await evaluate(`testState.stored.sheinEarnCapture.completed`), 1);
+  assert.ok((await evaluate(`testState.stored.sheinEarnCapture.error`)).includes("repetiu"));
+  await evaluate(`window.earnMode = "normal"; document.querySelector('#ofertabot-shein-earn button').click()`);
+  await until(`testState.stored.sheinEarnCapture.status === "completed"`);
+  await evaluate(`window.earnMode = "stall"`);
+  await prepareEarn({...earnConfig, run_id: "stop-test"});
+  await evaluate(`document.querySelector('#ofertabot-shein-earn button').click()`);
+  await until(`testState.stored.sheinEarnCapture?.run_id === "stop-test" && testState.stored.sheinEarnCapture.status === "running"`);
+  await evaluate(`[...document.querySelectorAll('#ofertabot-shein-earn button')].find(button=>button.textContent==='Parar').click()`);
+  await until(`testState.stored.sheinEarnCapture.status === "paused"`);
+  assert.equal(await evaluate(`testState.stored.sheinEarnCapture.completed`), 0);
+  await evaluate(`window.earnMode = "normal"; document.querySelector('#ofertabot-shein-earn button').click()`);
+  await until(`testState.stored.sheinEarnCapture.status === "completed"`);
+  const earnSaved = await evaluate(`testState.stored`);
+  await command("Page.addScriptToEvaluateOnNewDocument", {source: `testState.stored = ${JSON.stringify(earnSaved)};`});
+  await command("Page.navigate", {url: `${base}/popup.html?earn-results=1`});
+  await until(`document.body.dataset.market === "shein" && !document.getElementById('shein-load-earn').hidden`);
+  await evaluate(`document.getElementById('shein-load-earn').click()`);
+  await until(`document.querySelectorAll('.product').length === 2 && !document.getElementById('copy').disabled`);
+  await evaluate(`document.getElementById('copy').click()`);
+  await until(`!document.getElementById('capture').disabled`);
+  assert.equal((await evaluate(`testState.copied`)).split("\n").length, 2);
+  assert.ok((await evaluate(`testState.copied`)).includes("onelink.shein.com/earned-19671194?tracking=kept"));
+  await evaluate(`document.getElementById('shein-copy-messages').click()`);
+  await until(`!document.getElementById('capture').disabled`);
+  assert.ok((await evaluate(`testState.copied`)).includes("Oferta gerada pela SHEIN"));
+  await evaluate(`window.exportedBlob = null; URL.createObjectURL = blob => { window.exportedBlob = blob; return 'blob:test'; }; HTMLAnchorElement.prototype.click=function(){}; document.getElementById('shein-export').click()`);
+  await until(`window.exportedBlob !== null && !document.getElementById('capture').disabled`);
+  const earnedExport = JSON.parse(await evaluate(`window.exportedBlob.text()`));
+  assert.equal(earnedExport.items[0].affiliate_url, firstEarn.items[0].affiliate_url);
+  assert.ok(earnedExport.items[0].share_text.includes(firstEarn.items[0].affiliate_url));
+  console.log("PASS: Ganhe sequential preview capture, persistent results, duplicate-link pause, stop/resume, popup reload, affiliated clipboard and full-message JSON export");
   await command("Browser.close").catch(() => {});
 } finally {
   ws?.close(); server.close(); browser.kill();

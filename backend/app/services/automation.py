@@ -37,7 +37,7 @@ from app.db.base import (
 from app.services.affiliate_lifetime import EXPIRED_MESSAGE, lifetime
 from app.services.automation_destinations import selected_destinations
 from app.services.commissions import estimate_commission
-from app.services.copy import CopyGenerator
+from app.services.copy import CopyGenerator, shein_promotion_copy
 from app.services.marketplaces import MarketplaceError, NormalizedProduct, provider_for
 from app.services.mining_policy import mining_exclusion
 from app.services.publication_planning import PublicationPolicy, queue_order_key, random_slot
@@ -137,7 +137,7 @@ def score_product(product: NormalizedProduct, rule: MiningRule) -> tuple[int, di
 
 def message_for(product: NormalizedProduct, affiliate_url: str | None = None) -> str:
     value = SimpleNamespace(
-        title=product.title, category=product.category_name, price=product.price,
+        title=product.title, category=product.category_name, price=product.price, marketplace=product.marketplace,
         original_price=product.original_price, discount_percentage=product.discount_percentage,
         installments=None, installment_value=None, product_url=product.product_url,
     )
@@ -712,6 +712,8 @@ async def promote_candidate(
         estimated_indirect_commission=candidate.estimated_indirect_commission,
         estimated_coupon_commission=candidate.estimated_coupon_commission,
     )
+    if candidate.marketplace == "shein":
+        offer.generated_text = shein_promotion_copy(offer.generated_text, candidate.discount_percentage)
     candidate.affiliate_url = link
     candidate.status = CandidateStatus.approved
     candidate.reviewed_at = datetime.now(UTC)

@@ -103,7 +103,7 @@ class PublicationPolicy(BaseModel):
     rhythm_profiles: list[RhythmProfile] = Field(default_factory=list, max_length=20)
     bot_id: UUID | None = None
     destination_ids: list[UUID] = Field(default_factory=list, max_length=20)
-    preferred_marketplace: Literal["none", "shopee", "mercado_livre"] = "none"
+    preferred_marketplace: Literal["none", "shopee", "mercado_livre", "aliexpress", "shein"] = "none"
     allowed_weekdays: list[int] = Field(default_factory=lambda: list(range(7)), min_length=1, max_length=7)
     daily_limit: int = Field(default=0, ge=0, le=1000)
     max_queue_age_hours: int = Field(default=0, ge=0, le=8760)

@@ -10,3 +10,10 @@ node_modules/
 coverage/
 *.pyc
 whatsapp-bridge/sessions/
+
+supabase_backup/
+.vercel/
+.env.*
+!.env.example
+*.pem
+*.tsbuildinfo
