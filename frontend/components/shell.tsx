@@ -1,5 +1,7 @@
 "use client";
 
+import { useQuery } from "@tanstack/react-query";
+import { api } from "@/lib/api";
 import Link from "next/link";
 import {usePathname} from "next/navigation";
 import {useEffect, useState} from "react";
@@ -27,6 +29,24 @@ export function Shell({children}: {children: React.ReactNode}) {
   useEffect(() => {
     setTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light");
   }, []);
+
+  const session = useQuery({
+    queryKey: ["owner-session"],
+    queryFn: () => api("/auth/me"),
+    enabled: path !== "/login",
+    retry: false,
+  });
+  const [logoutError, setLogoutError] = useState("");
+  async function logout() {
+    try {
+      await api("/auth/logout", { method: "POST" });
+      window.location.replace("/login");
+    } catch {
+      setLogoutError("Falha ao encerrar a sessão. Tente novamente.");
+    }
+  }
+  if (path === "/login") return <main className="grid min-h-screen place-content-center px-4">{children}</main>;
+  if (!session.isSuccess) return <main className="p-8">{session.isError ? <button onClick={() => session.refetch()}>Tentar conectar novamente</button> : "Verificando acesso…"}</main>;
 
   function toggleTheme() {
     const next = theme === "light" ? "dark" : "light";
@@ -66,7 +86,8 @@ export function Shell({children}: {children: React.ReactNode}) {
         ><Icon size={17}/>{label}</Link>)}
       </nav>
       <div className="mt-6 rounded-xl border border-violet-400/10 bg-violet-500/5 p-3 text-xs text-violet-300">
-        Modo de desenvolvimento<br/><b className="text-violet-400">Acesso sem login</b>
+        <button type="button" onClick={logout}>Sair da conta</button>
+        {logoutError && <p role="alert">{logoutError}</p>}
       </div>
     </aside>
     <main className="mx-auto min-w-0 w-full max-w-7xl flex-1 p-5 md:p-10 xl:p-14"><OfferNavigation/>{children}</main>

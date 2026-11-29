@@ -14,6 +14,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "@/lib/api";
 import { PurpleSelect } from "@/components/purple-select";
 
+import HistoryCleanup from "@/components/history-cleanup";
 import TaskMaintenance from "@/components/task-maintenance";
 import WhatsAppOfferLogs from "@/components/whatsapp-offer-logs";
 
@@ -59,8 +60,8 @@ export default function Logs() {
     enabled: source !== "whatsapp",
     queryKey: ["logs"],
     queryFn: () => api<OfferLog[]>("/logs"),
-    refetchInterval: 3000,
-    refetchIntervalInBackground: true,
+    refetchInterval: 60000,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: "always",
     staleTime: 0,
   });
@@ -175,6 +176,7 @@ export default function Logs() {
   return (
     <>
       <h1 className="mb-5 text-3xl font-black">Logs</h1>
+      <HistoryCleanup/>
       <TaskMaintenance/>
       <section className="card mb-6">
         <label><span className="label">Informações dos logs</span><PurpleSelect ariaLabel="Filtrar origem dos logs" value={source} onChange={setSource} options={[

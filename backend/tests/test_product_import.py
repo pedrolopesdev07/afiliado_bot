@@ -169,7 +169,7 @@ async def test_short_shopee_link_can_use_api_after_blocked_html(monkeypatch):
     responses = [httpx.Response(302, headers={"location": "https://shopee.com.br/product/1/2"},
                                 request=httpx.Request("GET", "https://shope.ee/abc")),
                  httpx.Response(403, request=httpx.Request("GET", "https://shopee.com.br/product/1/2"))]
-    monkeypatch.setattr(httpx.AsyncClient, "get", AsyncMock(side_effect=responses))
+    monkeypatch.setattr(httpx.AsyncClient, "send", AsyncMock(side_effect=responses))
     expected = ImportedProduct("shopee", "1:2", "Fone", "https://example.test/i.jpg",
                                "https://shopee.com.br/product/1/2", Decimal("99"))
     monkeypatch.setattr(importer, "_import_shopee_api", AsyncMock(return_value=expected))

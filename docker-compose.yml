@@ -35,7 +35,7 @@ services:
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/telegram_offers
     volumes:
       - ./docs:/docs:ro
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -61,7 +61,7 @@ services:
   frontend:
     build: ./frontend
     env_file: ./frontend/.env
-    ports: ["3000:3000"]
+    ports: ["127.0.0.1:3000:3000"]
     depends_on: [backend]
 volumes:
   whatsapp_sessions:

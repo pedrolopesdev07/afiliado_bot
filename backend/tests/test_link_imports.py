@@ -411,7 +411,7 @@ class LinkImportsTests(unittest.IsolatedAsyncioTestCase):
             session.add_all([settings, rule])
             await session.commit()
             provider = SimpleNamespace(search_offers=AsyncMock(return_value=[NormalizedProduct(
-                marketplace="shopee", external_id="shopee-1", title="Fone novo",
+                marketplace="shopee", external_id="shopee-1", title="Fone novo", sales_count=150,
                 price=Decimal("80"), image_url="https://example.test/a.jpg",
                 product_url="https://shopee.com.br/product/1/2", affiliate_url="https://s.shopee.com.br/test")]))
             with patch("app.services.automation.provider_for", return_value=provider):

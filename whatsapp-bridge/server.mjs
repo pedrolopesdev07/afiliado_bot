@@ -6,6 +6,7 @@ import baileys, {BufferJSON, DisconnectReason, fetchLatestBaileysVersion, initAu
 import pino from "pino";
 import QRCode from "qrcode";
 import {encryptedStore} from "./storage.mjs";
+import {downloadImage} from "./download-image.mjs";
 import {offerMessage} from "./offer-message.mjs";
 import {deliveryGroup} from "./delivery-group.mjs";
 import {groupWelcome} from "./group-welcome.mjs";
@@ -228,6 +229,10 @@ const server = http.createServer(async (req, res) => {
         } catch {
           // No reservation or send has occurred: safe to retry after a delay.
           return reply(res, 200, {status: "deferred"});
+        }
+        if (content.image) {
+          try { content.image = await downloadImage(content.image.url); }
+          catch { return reply(res, 400, {error: "Invalid or unavailable image"}); }
         }
         state.rememberGroup(input.group_id);
         // Durable reservation before crossing the delivery boundary.

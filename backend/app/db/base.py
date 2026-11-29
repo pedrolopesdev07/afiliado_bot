@@ -168,6 +168,11 @@ class User(Base, TimestampMixin):
     id: Mapped[uuid.UUID] = pk()
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255))
+    session_digest: Mapped[str | None] = mapped_column(String(64))
+    session_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    failed_logins: Mapped[int] = mapped_column(Integer, server_default="0")
+    retry_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_totp_step: Mapped[int | None] = mapped_column(Integer)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 

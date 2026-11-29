@@ -1,14 +1,18 @@
+import logging
+import secrets
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
+import pyotp
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, select, union_all
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from starlette.concurrency import run_in_threadpool
 
-from app.api.deps import current_user
+from app.api.deps import current_user, session_digest
 from app.api.v1.aliexpress import router as aliexpress_router
 from app.api.v1.automation import router as automation_router
 from app.api.v1.link_imports import router as link_imports_router
@@ -18,7 +22,7 @@ from app.api.v1.offer_workflow import router as offer_workflow_router
 from app.api.v1.shein import router as shein_router
 from app.api.v1.whatsapp import router as whatsapp_router
 from app.core.config import get_settings
-from app.core.security import create_access_token, decrypt_token, encrypt_token, verify_password
+from app.core.security import decrypt_token, encrypt_token, verify_password
 from app.db.base import (
     DestinationType,
     Offer,
@@ -51,8 +55,8 @@ from app.schemas import (
 from app.services.affiliate_lifetime import expired_offer_count, require_valid_link
 from app.services.commissions import apply_offer_commission, estimate_commissions
 from app.services.copy import CopyGenerator
-from app.services.product_import import ProductImporter, ProductImportError
 from app.services.product_audience import QuizAudience, classify_audience, matches_quiz
+from app.services.product_import import ProductImporter, ProductImportError
 from app.services.telegram import TelegramDeliveryUnknown, TelegramError, TelegramService
 
 router = APIRouter()
@@ -72,25 +76,52 @@ router.include_router(whatsapp_router)
 
 @router.post("/auth/login", response_model=UserOut)
 async def login(data: LoginIn, response: Response, session: AsyncSession = Depends(get_session)):
-    user = (
-        await session.execute(select(User).where(User.email == data.email))
-    ).scalar_one_or_none()
-    if not user or not verify_password(data.password, user.password_hash):
-        raise HTTPException(401, "Credenciais inválidas")
-    response.set_cookie(
-        "access_token",
-        create_access_token(str(user.id)),
-        httponly=True,
-        samesite="lax",
-        secure=get_settings().app_env == "production",
-        max_age=1800,
-    )
+    settings = get_settings()
+    denied = HTTPException(401, "Credenciais inválidas")
+    if settings.admin_email.lower() == "admin@example.com" or data.email.lower() != settings.admin_email.lower():
+        raise denied
+    user = await session.scalar(select(User).where(
+        func.lower(User.email) == settings.admin_email.lower(), User.is_active.is_(True)
+    ).with_for_update())
+    if not user:
+        raise denied
+    now = datetime.now(UTC)
+    if user.retry_after and user.retry_after.replace(tzinfo=UTC) > now and user.failed_logins >= 5:
+        raise HTTPException(429, "Aguarde 15 minutos antes de tentar novamente.")
+    if not user.retry_after or user.retry_after.replace(tzinfo=UTC) <= now:
+        user.failed_logins = 0
+        user.retry_after = now + timedelta(minutes=15)
+    valid = await run_in_threadpool(verify_password, data.password, user.password_hash)
+    if valid and settings.admin_totp_secret:
+        otp = pyotp.TOTP(settings.admin_totp_secret)
+        step = otp.timecode(now)
+        valid = otp.verify(data.code or "", for_time=now) and step > (user.last_totp_step or 0)
+        if valid:
+            user.last_totp_step = step
+    if not valid:
+        user.failed_logins += 1
+        await session.commit()
+        logging.warning("owner_login_denied")
+        raise denied
+    token = secrets.token_urlsafe(32)
+    user.session_digest = session_digest(token)
+    user.session_until = now + timedelta(minutes=settings.access_token_minutes)
+    user.failed_logins = 0
+    user.retry_after = None
+    await session.commit()
+    logging.info("owner_login_success")
+    response.set_cookie("access_token", token, httponly=True, samesite="strict",
+                        secure=settings.app_env == "production", max_age=settings.access_token_minutes * 60)
     return user
 
 
 @router.post("/auth/logout", status_code=204)
-async def logout(response: Response):
-    response.delete_cookie("access_token")
+async def logout(response: Response, user=Depends(current_user), session=Depends(get_session)):
+    user.session_digest = None
+    user.session_until = None
+    await session.commit()
+    response.delete_cookie("access_token", httponly=True, samesite="strict",
+                           secure=get_settings().app_env == "production")
 
 
 @router.get("/auth/me", response_model=UserOut)

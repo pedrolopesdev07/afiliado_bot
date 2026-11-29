@@ -6,9 +6,9 @@ import { api } from "@/lib/api";
 export default function Login() {
   const router = useRouter();
   const login = useMutation({
-    mutationFn: (data: { email: string; password: string }) =>
+    mutationFn: (data: { email: string; password: string; code?: string }) =>
       api("/auth/login", { method: "POST", body: JSON.stringify(data) }),
-    onSuccess: () => router.push("/dashboard"),
+    onSuccess: () => router.replace("/dashboard"),
   });
   return (
     <form
@@ -17,6 +17,7 @@ export default function Login() {
         e.preventDefault();
         const form = new FormData(e.currentTarget);
         login.mutate({
+          code: String(form.get("code") || "") || undefined,
           email: String(form.get("email")),
           password: String(form.get("password")),
         });
@@ -36,9 +37,17 @@ export default function Login() {
           required
         />
       </label>
+      <label>
+        <span className="label">Código do autenticador</span>
+        <input name="code" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} autoComplete="one-time-code" />
+      </label>
       {login.error && (
         <p role="alert" className="text-sm text-rose-400">
-          {login.error.message}
+          <label>
+        <span className="label">Código do autenticador</span>
+        <input name="code" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} autoComplete="one-time-code" />
+      </label>
+      {login.error.message}
         </p>
       )}
       <button className="btn" disabled={login.isPending}>

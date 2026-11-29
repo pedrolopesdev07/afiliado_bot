@@ -48,8 +48,8 @@ from app.services.automation import (
 from app.services.automation_destinations import selected_destinations
 from app.services.commissions import estimate_commission
 from app.services.marketplaces import NormalizedProduct
-from app.services.shopee_categories import category_id
 from app.services.publication_planning import plan_candidate_queue, resolve_plan
+from app.services.shopee_categories import category_id
 
 router = APIRouter()
 
@@ -480,7 +480,7 @@ async def run_enabled_rules(
         )
         found += run.items_found
         accepted += run.items_accepted
-        candidate_ids.extend(getattr(run, "candidate_ids", []))
+        candidate_ids.extend(str(identity) for identity in getattr(run, "candidate_ids", []))
         warnings.extend(getattr(run, "warnings", []))
         if run.status.value == "failed":
             failures.append({"rule_id": str(rule.id), "name": rule.name, "error": run.error_message})
@@ -506,7 +506,7 @@ async def run_enabled_rules(
         sent = await process_publication_queue(session, user_id=user.id)
     mined_candidates = (await session.scalars(select(ProductCandidate).where(
         ProductCandidate.user_id == user.id,
-        ProductCandidate.id.in_([UUID(identity) for identity in dict.fromkeys(candidate_ids)]),
+        ProductCandidate.id.in_([UUID(str(identity)) for identity in dict.fromkeys(candidate_ids)]),
     ))).all() if candidate_ids else []
     by_id = {str(item.id): item for item in mined_candidates}
     return {
@@ -532,7 +532,7 @@ async def run_rule(
     run = await scan_rule(session, item)
     if run.status.value == "failed":
         raise HTTPException(502, run.error_message or "Falha no scanner")
-    sent = await process_publication_queue(session)
+    sent = await process_publication_queue(session, user_id=user.id)
     return {
         "id": str(run.id), "found": run.items_found,
         "accepted": run.items_accepted, "sent": sent,

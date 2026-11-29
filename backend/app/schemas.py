@@ -23,7 +23,8 @@ class ORMModel(BaseModel):
 
 class LoginIn(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(min_length=1, max_length=256)
+    code: str | None = Field(default=None, pattern=r"^[0-9]{6}$")
 
 
 class UserOut(ORMModel):

@@ -126,7 +126,7 @@ class ProductImporter:
         try:
             parsed = urlparse(value.strip())
             host = (parsed.hostname or "").lower()
-            if parsed.scheme not in {"http", "https"} or not host:
+            if parsed.scheme not in {"http", "https"} or not host or parsed.username or parsed.password or parsed.port not in (None, 80, 443):
                 raise ValueError
         except ValueError as exc:
             raise ProductImportError("Informe um link válido do Mercado Livre, Shopee ou SHEIN.") from exc
@@ -136,7 +136,7 @@ class ProductImporter:
             addresses = {item[4][0] for item in socket.getaddrinfo(host, None)}
         except OSError as exc:
             raise ProductImportError("Não foi possível localizar o endereço da oferta.") from exc
-        if any(ipaddress.ip_address(address).is_private for address in addresses):
+        if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
             raise ProductImportError("O endereço informado não é público.")
         return value.strip()
 
@@ -149,7 +149,17 @@ class ProductImporter:
         async with httpx.AsyncClient(headers=headers, timeout=15) as client:
             for _ in range(5):
                 try:
-                    response = await client.get(current, follow_redirects=False)
+                    request = client.build_request("GET", current)
+                    response = await client.send(request, stream=True, follow_redirects=False)
+                    try:
+                        content = bytearray()
+                        if not response.is_redirect and response.is_success:
+                            async for chunk in response.aiter_bytes(65536):
+                                if len(content) + len(chunk) > 5 * 1024 * 1024:
+                                    raise ProductImportError("Página acima do limite de 5 MB.")
+                                content.extend(chunk)
+                    finally:
+                        await response.aclose()
                 except httpx.RequestError as exc:
                     raise ProductImportError("Não foi possível consultar o marketplace. Tente novamente.") from exc
                 if response.is_redirect:
@@ -169,7 +179,7 @@ class ProductImporter:
                     )
                 if "mercado" in (response.url.host or "") or response.url.host == "meli.la":
                     response.encoding = "utf-8"
-                return str(response.url), response.text
+                return str(response.url), content.decode(response.encoding or "utf-8", errors="replace")
         raise ProductImportError("O link possui redirecionamentos demais.")
 
     @staticmethod
