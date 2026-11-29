@@ -11,6 +11,7 @@ export function encryptedStore(root, key, replacer, reviver, blobs) {
     return join(root, `${id}.enc`);
   }
   return {
+    async flush() { await Promise.allSettled([...pending.values()]); },
     async read(id) {
       await pending.get(id);
       let bytes;

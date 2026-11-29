@@ -18,10 +18,8 @@ if (!token || token.length < 32) throw new Error("Configure WHATSAPP_BRIDGE_TOKE
 const backend = (process.env.BACKEND_URL || "http://backend:8000").replace(/\/$/, "");
 const root = resolve(process.env.WHATSAPP_SESSION_PATH || "sessions");
 const fileStore = encryptedStore(root, process.env.WHATSAPP_SESSION_ENCRYPTION_KEY, BufferJSON.replacer, BufferJSON.reviver);
-const blobs = process.env.WHATSAPP_DATABASE_URL
-  ? await (await import("./postgres-store.mjs")).postgresBlobs(process.env.WHATSAPP_DATABASE_URL, root, fileStore)
-  : null;
-const store = blobs ? encryptedStore(root, process.env.WHATSAPP_SESSION_ENCRYPTION_KEY, BufferJSON.replacer, BufferJSON.reviver, blobs) : fileStore;
+let blobs = null, store = fileStore;
+let storageReady = !process.env.WHATSAPP_DATABASE_URL;
 const sessions = new Map(), starting = new Map();
 const logger = pino({level: "silent"}); // Baileys events can contain sensitive session material.
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -188,8 +186,9 @@ function reply(res, code, data) {
 }
 
 const server = http.createServer(async (req, res) => {
-  if (req.method === "GET" && req.url === "/health") return reply(res, 200, {status: "ok"});
+  if (req.method === "GET" && req.url === "/health") return reply(res, 200, {status: storageReady ? "ok" : "starting"});
   if (!authorized(req)) return reply(res, 401, {error: "Unauthorized"});
+  if (!storageReady) return reply(res, 503, {error: "Session storage starting"});
   const match = /^\/accounts\/([a-f0-9-]+)(?:\/(connect|disconnect|groups|send|watch-groups))?$/.exec(req.url || "");
   if (!match || !UUID.test(match[1])) return reply(res, 404, {error: "Not found"});
   const [, id, action] = match;
@@ -271,7 +270,31 @@ const server = http.createServer(async (req, res) => {
   }
 });
 server.listen(Number(process.env.PORT || 3100), "0.0.0.0");
-const storedIds = blobs ? await blobs.ids() : (await readdir(root).catch(() => [])).map(filename => filename.replace(/\.enc$/, ""));
-for (const id of storedIds) {
-  if (UUID.test(id)) open(id).catch(() => {});
+async function initializeStorage() {
+  if (process.env.WHATSAPP_DATABASE_URL) {
+    blobs = await (await import("./postgres-store.mjs")).postgresBlobs(process.env.WHATSAPP_DATABASE_URL, root, fileStore);
+    store = encryptedStore(root, process.env.WHATSAPP_SESSION_ENCRYPTION_KEY, BufferJSON.replacer, BufferJSON.reviver, blobs);
+  }
+  storageReady = true;
+  const ids = blobs ? await blobs.ids() : (await readdir(root).catch(() => [])).map(filename => filename.replace(/\.enc$/, ""));
+  for (const id of ids) {
+    if (UUID.test(id)) open(id).catch(error => console.error("WhatsApp restore failed", error.name));
+  }
 }
+initializeStorage().catch(error => {
+  console.error("WhatsApp storage unavailable", error.name);
+  process.exit(1);
+});
+async function shutdown() {
+  storageReady = false;
+  server.close();
+  for (const state of sessions.values()) {
+    state.stopped = true;
+    state.socket?.end();
+  }
+  await store.flush();
+  await blobs?.close();
+  process.exit(0);
+}
+process.once("SIGTERM", shutdown);
+process.once("SIGINT", shutdown);

@@ -2,6 +2,7 @@ import {Client} from "pg";
 import {readFile, readdir} from "node:fs/promises";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
+import {setTimeout as delay} from "node:timers/promises";
 
 const fileName = /^[a-f0-9-]{36}(?:-attempts)?\.enc$/i;
 
@@ -13,10 +14,14 @@ export async function postgresBlobs(connectionString, root, legacyStore) {
   const client = new Client({connectionString, ssl, connectionTimeoutMillis: 15000, keepAlive: true});
   client.on("error", () => { console.error("WhatsApp database connection lost"); process.exit(1); });
   await client.connect();
-  const {rows} = await client.query("SELECT pg_try_advisory_lock(724653902) AS acquired");
-  if (!rows[0].acquired) {
-    await client.end();
-    throw new Error("Another WhatsApp bridge owns the shared database");
+  while (true) {
+    const {rows} = await client.query("SELECT pg_try_advisory_lock(724653902) AS acquired");
+    if (rows[0].acquired) break;
+    if (process.env.APP_ENV !== "production") {
+      await client.end();
+      throw new Error("Another WhatsApp bridge owns the shared database");
+    }
+    await delay(3000);
   }
   // Import all legacy records atomically. Existing database records are authoritative.
   const files = await readdir(root).catch(e => { if (e.code === "ENOENT") return []; throw e; });
@@ -35,7 +40,10 @@ export async function postgresBlobs(connectionString, root, legacyStore) {
     throw error;
   }
   return {
-    close: () => client.end(),
+    async close() {
+      try { await client.query("SELECT pg_advisory_unlock(724653902)"); }
+      finally { await client.end(); }
+    },
     async ids() { return (await client.query("SELECT id FROM ofertabot_whatsapp.bridge_store")).rows.map(r=>r.id); },
     async read(id) { return (await client.query("SELECT ciphertext FROM ofertabot_whatsapp.bridge_store WHERE id=$1",[id])).rows[0]?.ciphertext; },
     async write(id,bytes) {
