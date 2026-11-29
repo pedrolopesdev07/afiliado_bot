@@ -4,6 +4,7 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 COPY *.mjs ./
+COPY supabase-ca.crt ./
 RUN mkdir -p /data && chown node:node /data
 USER node
 ENV WHATSAPP_SESSION_PATH=/data

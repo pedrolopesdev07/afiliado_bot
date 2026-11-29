@@ -1,1 +1,1 @@
-{"name":"ofertabot-whatsapp-bridge","private":true,"type":"module","scripts":{"start":"node server.mjs","test":"node --test"},"dependencies":{"@whiskeysockets/baileys":"6.7.22","ipaddr.js":"^2.3.0","pino":"^9.6.0","qrcode":"^1.5.4"},"engines":{"node":">=22"}}
+{"name":"ofertabot-whatsapp-bridge","private":true,"type":"module","scripts":{"start":"node server.mjs","test":"node --test"},"dependencies":{"@whiskeysockets/baileys":"6.7.22","ipaddr.js":"^2.3.0","pg":"8.16.3","pino":"^9.6.0","qrcode":"^1.5.4"},"engines":{"node":">=22"}}

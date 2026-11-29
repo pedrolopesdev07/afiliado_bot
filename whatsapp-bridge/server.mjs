@@ -15,8 +15,13 @@ import {futureEntries} from "./future-entries.mjs";
 const makeWASocket = typeof baileys === "function" ? baileys : baileys.default;
 const token = process.env.WHATSAPP_BRIDGE_TOKEN;
 if (!token || token.length < 32) throw new Error("Configure WHATSAPP_BRIDGE_TOKEN (at least 32 characters)");
+const backend = (process.env.BACKEND_URL || "http://backend:8000").replace(/\/$/, "");
 const root = resolve(process.env.WHATSAPP_SESSION_PATH || "sessions");
-const store = encryptedStore(root, process.env.WHATSAPP_SESSION_ENCRYPTION_KEY, BufferJSON.replacer, BufferJSON.reviver);
+const fileStore = encryptedStore(root, process.env.WHATSAPP_SESSION_ENCRYPTION_KEY, BufferJSON.replacer, BufferJSON.reviver);
+const blobs = process.env.WHATSAPP_DATABASE_URL
+  ? await (await import("./postgres-store.mjs")).postgresBlobs(process.env.WHATSAPP_DATABASE_URL, root, fileStore)
+  : null;
+const store = blobs ? encryptedStore(root, process.env.WHATSAPP_SESSION_ENCRYPTION_KEY, BufferJSON.replacer, BufferJSON.reviver, blobs) : fileStore;
 const sessions = new Map(), starting = new Map();
 const logger = pino({level: "silent"}); // Baileys events can contain sensitive session material.
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -69,7 +74,7 @@ async function create(id, explicit) {
   let entriesReady = false;
   let selectedGroups = new Set();
   async function loadSelectedGroups() {
-    const response = await fetch(`http://backend:8000/api/v1/whatsapp/internal/welcome-groups/${id}`, {
+    const response = await fetch(`${backend}/api/v1/whatsapp/internal/welcome-groups/${id}`, {
       headers: {Authorization: `Bearer ${token}`},
       signal: AbortSignal.timeout(10000),
     });
@@ -83,7 +88,7 @@ async function create(id, explicit) {
     isActive,
     isSelected: async groupId => (await loadSelectedGroups()).has(groupId),
     onJoin: async groupId => {
-      const response = await fetch("http://backend:8000/api/v1/whatsapp/internal/member-joined", {
+      const response = await fetch(`${backend}/api/v1/whatsapp/internal/member-joined`, {
         method: "POST",
         headers: {"Content-Type": "application/json", Authorization: `Bearer ${token}`},
         body: JSON.stringify({account_id: id, group_id: groupId, event_id: randomUUID()}),
@@ -183,6 +188,7 @@ function reply(res, code, data) {
 }
 
 const server = http.createServer(async (req, res) => {
+  if (req.method === "GET" && req.url === "/health") return reply(res, 200, {status: "ok"});
   if (!authorized(req)) return reply(res, 401, {error: "Unauthorized"});
   const match = /^\/accounts\/([a-f0-9-]+)(?:\/(connect|disconnect|groups|send|watch-groups))?$/.exec(req.url || "");
   if (!match || !UUID.test(match[1])) return reply(res, 404, {error: "Not found"});
@@ -264,8 +270,8 @@ const server = http.createServer(async (req, res) => {
     return reply(res, 503, {error: "WhatsApp operation unavailable"});
   }
 });
-server.listen(3100, "0.0.0.0");
-for (const filename of await readdir(root).catch(() => [])) {
-  const id = filename.replace(/\.enc$/, "");
+server.listen(Number(process.env.PORT || 3100), "0.0.0.0");
+const storedIds = blobs ? await blobs.ids() : (await readdir(root).catch(() => [])).map(filename => filename.replace(/\.enc$/, ""));
+for (const id of storedIds) {
   if (UUID.test(id)) open(id).catch(() => {});
 }
