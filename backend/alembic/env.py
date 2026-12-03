@@ -1,12 +1,11 @@
-import ssl
 from logging.config import fileConfig
-from pathlib import Path
 
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
 from app.core.config import get_settings
+from app.core.db_tls import connection_options
 from app.db.base import Base
 
 config = context.config
@@ -31,8 +30,10 @@ def offline():
 
 async def online():
     engine = async_engine_from_config(
-        config.get_section(config.config_ini_section), prefix="sqlalchemy.", poolclass=pool.NullPool,
-        connect_args={"ssl": ssl.create_default_context(cafile=str(Path(__file__).resolve().parents[1] / "supabase-ca.crt"))} if get_settings().app_env == "production" else {}
+        config.get_section(config.config_ini_section),
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+        connect_args=connection_options(get_settings().app_env),
     )
 
     def run(connection):

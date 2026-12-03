@@ -1,0 +1,40 @@
+name: Infrastructure checks
+on:
+  push:
+    paths: ['backend/**', 'frontend/**', 'whatsapp-bridge/**', 'compose.cloud.yaml', '.github/workflows/infra.yml']
+  pull_request:
+    paths: ['backend/**', 'frontend/**', 'whatsapp-bridge/**', 'compose.cloud.yaml', '.github/workflows/infra.yml']
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: infra_test_ci
+          POSTGRES_PASSWORD: test
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 3s --health-timeout 3s --health-retries 15
+    env:
+      APP_ENV: test
+      DATABASE_URL: postgresql+asyncpg://postgres:test@localhost:5432/infra_test_ci
+      INFRA_TEST_PG_URL: postgresql://postgres:test@localhost:5432/infra_test_ci
+      INFRA_TEST_DATABASE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - run: pip install './backend[dev]'
+      - run: alembic upgrade head && python -m pytest tests/test_infrastructure.py tests/test_infra_postgres.py tests/test_infra_gateway.py
+        working-directory: backend
+      - run: npm ci && node --test
+        working-directory: whatsapp-bridge
+      - run: npm ci && npm test && npm run build
+        working-directory: frontend
+        env:
+          API_ORIGIN: http://backend:8000
+

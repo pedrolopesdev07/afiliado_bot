@@ -21,6 +21,7 @@ from app.db.base import (
 )
 from app.db.session import get_session
 from app.services.affiliate_lifetime import require_valid_link
+from app.services.infrastructure import welcomes_allowed
 from app.services.queue_diagnostics import aware
 from app.services.whatsapp import account_stats, bridge, eligibility, send_now, sync_connection
 
@@ -39,6 +40,8 @@ async def welcome_groups(account_id: UUID, authorization: str = Header(default="
     token = get_settings().whatsapp_bridge_token
     if not token or not compare_digest(authorization, f"Bearer {token}"):
         raise HTTPException(401, "Nao autorizado.")
+    if not await welcomes_allowed(session):
+        return {"group_ids": []}
     groups = (await session.scalars(select(WhatsAppDestination.group_id).join(
         WhatsAppAccount, WhatsAppAccount.id == WhatsAppDestination.account_id
     ).where(
@@ -57,6 +60,8 @@ async def member_joined(data: MemberJoinedIn, authorization: str = Header(defaul
     token = get_settings().whatsapp_bridge_token
     if not token or not compare_digest(authorization, f"Bearer {token}"):
         raise HTTPException(401, "Não autorizado.")
+    if not await welcomes_allowed(session):
+        return {"status": "paused"}
     from app.services.whatsapp import send_join_offer
     return await send_join_offer(session, data.account_id, data.group_id, str(data.event_id))
 

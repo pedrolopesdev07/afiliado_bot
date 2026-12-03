@@ -58,10 +58,26 @@ services:
       redis:
         condition: service_healthy
     command: celery -A app.worker.celery beat --loglevel=INFO
+  controller:
+    build: ./backend
+    env_file: ./backend/.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/telegram_offers
+    command: python -m app.services.infrastructure controller
+    restart: unless-stopped
+    depends_on: [backend]
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        API_ORIGIN: http://backend:8000
+        NEXT_PUBLIC_API_URL: /api/v1
+    environment:
+      NEXT_PUBLIC_API_URL: /api/v1
     env_file: ./frontend/.env
-    ports: ["127.0.0.1:3000:3000"]
+    # FRONTEND_BIND is set by scripts/start-local.ps1. Keeping localhost as the
+    # fallback prevents accidental exposure when Compose is run manually.
+    ports: ["${FRONTEND_BIND:-127.0.0.1}:3000:3000"]
     depends_on: [backend]
 volumes:
   whatsapp_sessions:

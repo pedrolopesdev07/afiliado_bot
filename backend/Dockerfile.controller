@@ -1,0 +1,6 @@
+ARG APP_IMAGE
+FROM ${APP_IMAGE}
+USER root
+RUN pip install --no-cache-dir "oci>=2.140,<3"
+USER ofertabot
+CMD ["python", "-m", "app.services.infrastructure", "controller"]

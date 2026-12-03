@@ -1,0 +1,60 @@
+# Separate deployment from the workstation. Supply the same version on each host.
+name: ofertabot-cloud
+services:
+  backend:
+    profiles: [core]
+    image: ${APP_IMAGE:?Use uma imagem versionada do backend}
+    env_file: ./backend/.env.cloud
+    restart: unless-stopped
+  routing:
+    profiles: [core]
+    image: ${APP_IMAGE}
+    env_file: ./backend/.env.cloud
+    command: uvicorn app.infra_gateway:app --host 0.0.0.0 --port 8000
+    restart: unless-stopped
+  node-api:
+    profiles: [node]
+    image: ${APP_IMAGE}
+    env_file: ./backend/.env.cloud
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports: ["127.0.0.1:8080:8000"]
+    restart: unless-stopped
+  frontend:
+    profiles: [core]
+    image: ${WEB_IMAGE:?Use uma imagem versionada do frontend}
+    restart: unless-stopped
+  whatsapp:
+    profiles: [core]
+    image: ${BRIDGE_IMAGE:?Use uma imagem versionada da ponte}
+    env_file: ./whatsapp-bridge/.env.cloud
+    volumes: [sessions:/data]
+    environment:
+      WHATSAPP_SESSION_PATH: /data
+    restart: unless-stopped
+  gateway:
+    profiles: [core]
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    ports: ["80:80","443:443"]
+    environment:
+      PANEL_DOMAIN: ${PANEL_DOMAIN:-localhost}
+      BRIDGE_DOMAIN: ${BRIDGE_DOMAIN:-bridge.localhost}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+  controller:
+    profiles: [control]
+    image: ${CONTROL_IMAGE:-${APP_IMAGE}}
+    env_file: ./deploy/.env.controller
+    command: python -m app.services.infrastructure controller
+    restart: unless-stopped
+  agent:
+    profiles: [node]
+    image: ${APP_IMAGE}
+    env_file: ./backend/.env.cloud
+    command: python -m app.services.infrastructure agent
+    stop_grace_period: 5m
+    restart: unless-stopped
+volumes:
+  sessions:
+  certificates:

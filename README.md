@@ -69,3 +69,7 @@ Após cinco minutos, a central de automação permite informar **Conferi: a mens
 Instale as dependências no mesmo ambiente usado pelos testes: `python -m pip install -e ".[dev]"` dentro de `backend`. `tzdata` já faz parte dessas dependências e fornece os horários de Brasília no Windows. Execute `python -m pytest -q` e `python -m ruff check .`. No frontend, execute `npm ci`, `npm test` e `npm run build`. No PowerShell com scripts desabilitados, use `npm.cmd`.
 
 Os testes PostgreSQL exigem `TEST_DATABASE_URL` apontando para um banco exclusivo chamado `codex_miner_test`; eles recriam suas tabelas. Sem essa configuração, esses testes são ignorados. Os demais testes de publicação usam SQLite e Telegram simulado, sem enviar mensagens reais.
+
+## Infraestrutura e acesso pelo celular
+
+[Configuração do Docker, orquestração e implantação em nuvem](docs/infraestrutura.md).

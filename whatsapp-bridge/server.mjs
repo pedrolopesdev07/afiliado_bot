@@ -186,9 +186,9 @@ function reply(res, code, data) {
 }
 
 const server = http.createServer(async (req, res) => {
-  if (req.method === "GET" && req.url === "/health") return reply(res, 200, {status: storageReady ? "ok" : "starting"});
   if (!authorized(req)) return reply(res, 401, {error: "Unauthorized"});
   if (!storageReady) return reply(res, 503, {error: "Session storage starting"});
+  if (req.method === "GET" && req.url === "/health") return reply(res, 200, {status: "ok"});
   const match = /^\/accounts\/([a-f0-9-]+)(?:\/(connect|disconnect|groups|send|watch-groups))?$/.exec(req.url || "");
   if (!match || !UUID.test(match[1])) return reply(res, 404, {error: "Not found"});
   const [, id, action] = match;

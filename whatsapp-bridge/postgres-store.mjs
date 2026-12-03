@@ -30,7 +30,7 @@ export async function postgresBlobs(connectionString, root, legacyStore) {
     for (const file of files.filter(f => fileName.test(f))) {
       const id = file.slice(0,-4);
       await legacyStore.read(id); // Verify the key before importing ciphertext.
-      await client.query("INSERT INTO ofertabot_whatsapp.bridge_store(id,ciphertext) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+      await client.query("INSERT INTO ofertabot_infra.bridge_store(id,ciphertext) VALUES ($1,$2) ON CONFLICT DO NOTHING",
                          [id,await readFile(join(root,file))]);
     }
     await client.query("COMMIT");
@@ -44,10 +44,10 @@ export async function postgresBlobs(connectionString, root, legacyStore) {
       try { await client.query("SELECT pg_advisory_unlock(724653902)"); }
       finally { await client.end(); }
     },
-    async ids() { return (await client.query("SELECT id FROM ofertabot_whatsapp.bridge_store")).rows.map(r=>r.id); },
-    async read(id) { return (await client.query("SELECT ciphertext FROM ofertabot_whatsapp.bridge_store WHERE id=$1",[id])).rows[0]?.ciphertext; },
+    async ids() { return (await client.query("SELECT id FROM ofertabot_infra.bridge_store")).rows.map(r=>r.id); },
+    async read(id) { return (await client.query("SELECT ciphertext FROM ofertabot_infra.bridge_store WHERE id=$1",[id])).rows[0]?.ciphertext; },
     async write(id,bytes) {
-      await client.query("INSERT INTO ofertabot_whatsapp.bridge_store(id,ciphertext) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET ciphertext=excluded.ciphertext",[id,bytes]);
+      await client.query("INSERT INTO ofertabot_infra.bridge_store(id,ciphertext) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET ciphertext=excluded.ciphertext",[id,bytes]);
     },
   };
 }

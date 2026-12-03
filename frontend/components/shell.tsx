@@ -17,6 +17,7 @@ const links = [
   {href: "/whatsapp", label: "WhatsApp", icon: Send},
   {href: "/bots", label: "Meus bots", icon: Bot},
   {href: "/telegram", label: "Canais", icon: RadioTower},
+  {href: "/infrastructure", label: "Infraestrutura", icon: RadioTower},
   {href: "/logs", label: "Logs", icon: FileClock},
 ];
 
